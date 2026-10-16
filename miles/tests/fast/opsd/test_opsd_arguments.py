@@ -160,3 +160,34 @@ def test_cyclic_recipe_cannot_silently_apply_to_an_ordinary_run(tmp_path, key, v
     setattr(args, key, value)
     with pytest.raises(ValueError, match="require a cyclic teacher"):
         validate_opsd_args(args)
+
+
+def test_pi_only_token_clip_requires_a_cyclic_run_and_a_positive_value(tmp_path):
+    args = _args(tmp_path)
+    assert args.opsd_cyclic_pi_token_clip is None
+    args.opsd_cyclic_pi_token_clip = 1e-7
+    with pytest.raises(ValueError, match="cyclic teacher"):
+        validate_opsd_args(args)
+    for value in (0.0, -1e-7, float("inf")):
+        args = _cyclic_args(tmp_path)
+        args.opsd_cyclic_pi_token_clip = value
+        with pytest.raises(ValueError, match="finite and positive"):
+            validate_opsd_args(args)
+    args = _cyclic_args(tmp_path)
+    args.opsd_cyclic_pi_token_clip = 1e-7
+    validate_opsd_args(args)
+
+
+def test_worked_opd_slots_require_a_cyclic_run(tmp_path):
+    args = _args(tmp_path)
+    assert args.opsd_cyclic_opd_context == "none"
+    args.opsd_cyclic_opd_context = "worked"
+    with pytest.raises(ValueError, match="cyclic teacher"):
+        validate_opsd_args(args)
+    args = _cyclic_args(tmp_path)
+    args.opsd_cyclic_opd_context = "worked"
+    validate_opsd_args(args)
+
+
+def test_thinking_prefixes_are_opt_in(tmp_path):
+    assert _args(tmp_path).opsd_thinking is False

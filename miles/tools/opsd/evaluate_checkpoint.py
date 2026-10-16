@@ -1,4 +1,4 @@
-"""Eight-response, non-thinking evaluation against dedicated SGLang endpoints.
+"""Eight-response evaluation against dedicated SGLang endpoints; non-thinking unless the plan enables thinking.
 
 The caller owns the servers and pins an immutable full HF checkpoint (or a legacy
 LoRA adapter) before requests begin. Prompt-only JSONL and separate labels prevent PI leakage. Results
@@ -163,13 +163,13 @@ class _GradingTimeout(BaseException):
     """Escape the symbolic helper's ordinary Exception fallback on timeout."""
 
 
-def _grade(rows, labels):
+def _grade(rows, labels, *, thinking=False):
     previous_handler = signal.signal(signal.SIGALRM, _grade_timeout)
     try:
         for row in rows:
             signal.setitimer(signal.ITIMER_REAL, 2)
             try:
-                _grade_one(row, labels[row["id"]])
+                _grade_one(row, labels[row["id"]], thinking=thinking)
             except _GradingTimeout:
                 row.update(extracted_answer=None, correct=False, parse_failure=True, grader_timeout=True)
             finally:
@@ -191,8 +191,16 @@ def _integer_answer(text):
     return int(value)
 
 
-def _grade_one(row, gold):
-    answer = extract_boxed_answer(row["text"])
+def _final_answer_text(text, *, thinking):
+    """Thinking-mode outputs are graded after the last </think>, as Miles' math reward does; an unclosed block has no answer."""
+    if not thinking:
+        return text
+    return text.rsplit("</think>", 1)[1] if "</think>" in text else None
+
+
+def _grade_one(row, gold, *, thinking=False):
+    final = _final_answer_text(row["text"], thinking=thinking)
+    answer = None if final is None else extract_boxed_answer(final)
     if "\\boxed" in gold:
         gold = extract_boxed_answer(gold)
     correct = False
@@ -249,8 +257,9 @@ async def _evaluate(args):
     task = plan.get("task", "math")
     if task not in {"math", "code"}:
         raise ValueError("Unknown evaluation task")
-    if spec["thinking"] or spec["pi"] or spec["samples_per_question"] != args.responses:
-        raise ValueError("This evaluator requires non-thinking, unprivileged, eight-response evaluation")
+    if spec["pi"] or spec["samples_per_question"] != args.responses:
+        raise ValueError("This evaluator requires unprivileged, eight-response evaluation")
+    thinking = bool(spec["thinking"])
     sampling = {key: spec[key] for key in ["temperature", "top_p", "top_k", "min_p"]}
     sampling["max_new_tokens"] = spec["response_cap"]
     prompts = [json.loads(line) for line in args.prompts.read_text().splitlines()]
@@ -266,7 +275,10 @@ async def _evaluate(args):
     # Every branch retains the pinned base tokenizer/template; only weights change.
     tokenizer = AutoTokenizer.from_pretrained(args.model, local_files_only=True)
     provenance = _provenance(args, tokenizer)
-    prefixes = [make_study_prefixes(tokenizer, problem=row["problem"], context=None, task=task).student_ids for row in prompts]
+    prefixes = [
+        make_study_prefixes(tokenizer, problem=row["problem"], context=None, task=task, thinking=thinking).student_ids
+        for row in prompts
+    ]
     if any(
         len(prefix) > spec["templated_prefix_cap"] or len(prefix) + spec["response_cap"] > spec["total_context_cap"]
         for prefix in prefixes
@@ -323,7 +335,7 @@ async def _evaluate(args):
         provenance["grader_sha256"] = _file_hash(Path(__file__).with_name("code_sandbox_worker.py"))
         provenance["code_evaluator"] = plan["code_evaluator"]
     else:
-        _grade(rows, labels)
+        _grade(rows, labels, thinking=thinking)
     provenance["grading_seconds"] = time.monotonic() - grading_start
     _save_results(args, rows, spec, elapsed, provenance, adapter_hash, checkpoint_hash)
 

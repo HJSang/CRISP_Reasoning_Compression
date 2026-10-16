@@ -93,6 +93,15 @@ def init_wandb_primary(args):
             planned_updates=getattr(args, "num_rollout", None),
             cyclic_optimizer_policy=getattr(args, "opsd_cyclic_optimizer_policy", "reset_each_phase"),
             cyclic_lr_schedule=getattr(args, "opsd_cyclic_lr_schedule", "constant"),
+            pi_token_clip=getattr(args, "opsd_cyclic_pi_token_clip", None),
+            cyclic_opd_context=getattr(args, "opsd_cyclic_opd_context", "none"),
+            thinking=getattr(args, "opsd_thinking", False),
+            rollout_max_response_len=getattr(args, "rollout_max_response_len", None),
+            alpha_schedule=getattr(args, "opsd_alpha_schedule", None),
+            alpha_kl_budget=getattr(args, "opsd_alpha_kl_budget", None),
+            alpha_eos_anchor=getattr(args, "opsd_alpha_eos_anchor", False),
+            alpha_values=getattr(args, "opsd_alpha_values", None),
+            opd_divergence=getattr(args, "opsd_cyclic_opd_divergence", "forward"),
         )
 
     wandb.init(**init_kwargs)

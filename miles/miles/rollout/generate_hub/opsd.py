@@ -11,7 +11,8 @@ from miles.rollout.generate_utils.generate_endpoint_utils import (
     update_sample_from_response,
 )
 from miles.utils.http_utils import post
-from miles.utils.opsd_cyclic import cyclic_step
+from miles.utils.opsd_alpha import grade_math_response
+from miles.utils.opsd_cyclic import cyclic_step, rollout_context
 from miles.utils.opsd_prompts import make_opsd_prefixes, make_study_prefixes, validate_response_ids
 
 
@@ -23,7 +24,7 @@ async def generate(input: GenerateFnInput) -> GenerateFnOutput:
     if getattr(args, "opsd_cyclic_teacher_policy", None) is not None and not input.evaluation:
         step = cyclic_step(args, input.rollout_id)
         # The validated run schedule owns this context; data rows cannot override it.
-        mode = step.context
+        mode = rollout_context(args, step)
         sample.metadata = sample.metadata | {
             "opsd_cyclic_rollout_id": input.rollout_id,
             "opsd_cyclic_context": mode,
@@ -42,7 +43,8 @@ async def generate(input: GenerateFnInput) -> GenerateFnOutput:
         if key and not input.evaluation and (not isinstance(context, str) or not context.strip()):
             raise ValueError(f"OPSD {mode} context must be nonempty text")
         prefixes = make_study_prefixes(
-            input.state.tokenizer, problem=sample.prompt, context=context, task=getattr(args, "opsd_task", "math")
+            input.state.tokenizer, problem=sample.prompt, context=context, task=getattr(args, "opsd_task", "math"),
+            thinking=getattr(args, "opsd_thinking", False),
         )
     pad_token_id = input.state.tokenizer.pad_token_id
     # The author masks every PAD ID, including IDs inside a rendered chat prefix.
@@ -82,4 +84,7 @@ async def generate(input: GenerateFnInput) -> GenerateFnOutput:
     sample.loss_mask = [int(token != pad_token_id) for token in response]
     if not input.evaluation:
         sample.reward = 0.0  # OPSD uses distributions, not a reward model.
+        if getattr(args, "opsd_alpha_schedule", None) is not None:
+            # Outcome gating only: graded train accuracy never enters the loss.
+            sample.reward = float(grade_math_response(sample.response, sample.metadata["answer"]))
     return GenerateFnOutput(samples=sample)

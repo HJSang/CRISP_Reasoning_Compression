@@ -2,7 +2,9 @@
 
 import math
 
-from miles.utils.opsd_cyclic import cyclic_learning_rate, cyclic_optimizer_updates, cyclic_step
+from miles.utils.opsd_cyclic import (
+    cyclic_learning_rate, cyclic_optimizer_updates, cyclic_step, cyclic_token_clip, rollout_context,
+)
 
 
 def initialize_cyclic(actor):
@@ -28,7 +30,7 @@ def begin_cyclic_step(actor, rollout_data, *, rollout_id, num_optimizer_steps):
         rollout_data["tokens"], rollout_data["response_lengths"], rollout_data["teacher_prompt_ids"], strict=True
     ):
         student_prefix = tokens[:len(tokens) - response_length].tolist()
-        if (list(prefix) == student_prefix) != (step.context == "none"):
+        if (list(prefix) == student_prefix) != (rollout_context(actor.args, step) == "none"):
             raise ValueError("Cyclic OPSD teacher prefix disagrees with the scheduled PI/OPD phase")
     actor.opsd_cyclic_applied_lr = _checked_learning_rate(actor, completed_updates=rollout_id)
     if step.optimizer_reset:
@@ -55,7 +57,7 @@ def complete_cyclic_step(actor, *, rollout_id):
         actor.opsd_cyclic_teacher_source_update = rollout_id + 1
     actor.opsd_cyclic_completed_updates = rollout_id + 1
     actor.opsd_cyclic_optimizer_updates = optimizer_updates
-    return {
+    metrics = {
         "train/step": rollout_id,
         **step.metrics(),
         "train/cyclic_teacher_refreshed": int(refresh),
@@ -64,6 +66,9 @@ def complete_cyclic_step(actor, *, rollout_id):
         "train/cyclic_applied_lr": actor.opsd_cyclic_applied_lr,
         "train/cyclic_next_lr": next_lr,
     }
+    if getattr(actor.args, "opsd_cyclic_pi_token_clip", None) is not None:
+        metrics["train/cyclic_token_clip"] = cyclic_token_clip(actor.args, rollout_id) or 0.0
+    return metrics
 
 
 def _checked_learning_rate(actor, *, completed_updates):

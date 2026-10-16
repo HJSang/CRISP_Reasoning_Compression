@@ -6,7 +6,7 @@ import time
 from pathlib import Path
 
 from miles.utils.opsd_checkpoint import checkpoint_digest
-from miles.utils.opsd_cyclic import cyclic_evaluation_suites
+from miles.utils.opsd_cyclic import scheduled_evaluation_suites
 
 
 def evaluation_steps(updates: int) -> tuple[int, ...]:
@@ -44,11 +44,9 @@ def enqueue_evaluation(args, rollout_id, checkpoint_dir, hf_checkpoint_dir):
     if stop_after is not None:
         final_step = min(final_step, args.start_rollout_id + stop_after)
     suites = ("benchmark",) if step in evaluation_steps(args.num_rollout) or step == final_step else ()
-    if getattr(args, "opsd_cyclic_teacher_policy", None) is not None:
-        suites = cyclic_evaluation_suites(
-            step, planned_updates=args.num_rollout,
-            pi_updates=args.opsd_cyclic_pi_updates, opd_updates=args.opsd_cyclic_opd_updates,
-        )
+    # Alpha runs reuse the phase-study evaluation positions (from the cyclic phase lengths) for comparability.
+    if getattr(args, "opsd_cyclic_teacher_policy", None) is not None or getattr(args, "opsd_alpha_schedule", None):
+        suites = scheduled_evaluation_suites(args, step)
     if not suites:
         return
     if queue is None:

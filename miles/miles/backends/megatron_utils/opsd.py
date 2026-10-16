@@ -9,6 +9,7 @@ import torch
 import torch.distributed as dist
 
 from miles.backends.megatron_utils.lora.utils import _is_adapter_param_name
+from miles.backends.megatron_utils.opsd_alpha import alpha_targets
 from miles.backends.training_utils.data.opsd import teacher_batch
 from miles.backends.training_utils.data.rollout import DataIterator
 from miles.backends.training_utils.loss.hub.opsd import OPSDTarget, response_logits
@@ -106,10 +107,11 @@ def score_teacher(actor, rollout_data, num_microbatches, *, rollout_id):
         raise ValueError("OPSD model vocabulary must cover the HF vocabulary and divide evenly across TP")
     width = model_vocab_size // tp.size
     real_width = min(width, max(0, args.vocab_size - tp.rank * width))
-    if getattr(args, "opsd_target", "frozen") == "transported":
+    alpha = getattr(args, "opsd_alpha_schedule", None) is not None
+    if getattr(args, "opsd_target", "frozen") == "transported" or alpha:
         staging_bytes = 4 * sum(rollout_data["response_lengths"]) * real_width * 4
         if staging_bytes > args.opsd_aggregate_staging_gib * 1024**3:
-            raise ValueError("Transported OPSD targets exceed the aggregate CPU staging budget")
+            raise ValueError("Transported or alpha OPSD targets exceed the aggregate CPU staging budget")
     data = teacher_batch(
         rollout_data,
         seq_length=args.seq_length,
@@ -136,6 +138,11 @@ def score_teacher(actor, rollout_data, num_microbatches, *, rollout_id):
             if _target_identity(averaged) != _target_identity(original):
                 raise ValueError("Initial EMA target identity differs from the original teacher")
             torch.testing.assert_close(averaged.log_probs, original.log_probs, atol=0, rtol=0)
+    if alpha:
+        # q+ above uses the worked-PI prefix; q0 is the same teacher on the exact student sequence.
+        unprivileged = {key: rollout_data[key] for key in data}
+        reference = _score(actor, unprivileged, num_microbatches, rollout_id=rollout_id, width=width, model_tag="teacher")
+        targets = alpha_targets(actor, targets, reference, device=rollout_data["tokens"][0].device, rollout_id=rollout_id)
     if target_mode == "transported":
         # No-PI passes use the exact student sequence, never an empty context wrapper.
         unprivileged = {key: rollout_data[key] for key in data}

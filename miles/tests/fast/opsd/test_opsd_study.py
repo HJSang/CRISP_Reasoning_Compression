@@ -222,3 +222,51 @@ def test_replication_warmup_exports_only_final_and_resets_adam(monkeypatch):
     assert '--opsd-retain-final-eval-snapshot' in argv
     assert '--no-load-optim' in argv and '--no-load-rng' in argv and '--save' not in argv
     assert argv[argv.index('--seed') + 1] == argv[argv.index('--rollout-seed') + 1] == '29'
+
+
+def _clip_args(pi_updates, clip):
+    return Namespace(opsd_beta=0, opsd_temperature=1, opsd_token_clip=0, vocab_size=5, opsd_reduction="sample_mean",
+                     opsd_cyclic_pi_token_clip=clip, opsd_cyclic_teacher_policy="cycle_refresh", num_rollout=88,
+                     opsd_cyclic_pi_updates=pi_updates, opsd_cyclic_opd_updates=2,
+                     opsd_cyclic_optimizer_policy="reset_each_phase")
+
+
+@pytest.mark.parametrize("pi_updates,clipped", [(9, True), (2, False)])
+def test_pi_only_clip_applies_on_worked_pi_rollouts_and_reports_the_unclipped_loss(monkeypatch, pi_updates, clipped):
+    from miles.backends.training_utils import parallel
+    from miles.backends.training_utils.loss.hub.opsd import reference_loss
+    from miles.backends.training_utils.loss.hub.opsd_math import OPSDLossConfig
+
+    monkeypatch.setattr(parallel, "_parallel_state", Namespace(tp=Namespace(rank=0, size=1, group=None)))
+    logits, batch, _ = _loss_fixture()  # rollout 3: PI with 9 PI updates per cycle, OPD with 2
+    loss, _, log = opsd_loss_function(_clip_args(pi_updates, 1e-2), batch, logits)
+    expected_clip = 1e-2 if clipped else None
+    expected, _ = reference_loss(logits, batch, config=OPSDLossConfig(temperature=1, token_clip=expected_clip),
+                                 vocab_size=5, reduction="sample_mean")
+    unclipped, _ = reference_loss(logits, batch, config=OPSDLossConfig(temperature=1, token_clip=None),
+                                  vocab_size=5, reduction="sample_mean")
+    torch.testing.assert_close(loss, expected)
+    assert log["keys"] == ["opsd_loss", "opsd_valid_tokens", "opsd_unclipped_loss", "opsd_token_clip"]
+    torch.testing.assert_close(log["values"][3] / 2, unclipped.detach())
+    assert log["values"][4].item() / 2 == pytest.approx(1e-2 if clipped else 0.0)
+    assert (loss < unclipped).item() is clipped
+
+
+def test_static_recipes_log_only_the_original_metrics(monkeypatch):
+    from miles.backends.training_utils import parallel
+
+    monkeypatch.setattr(parallel, "_parallel_state", Namespace(tp=Namespace(rank=0, size=1, group=None)))
+    logits, batch, _ = _loss_fixture()
+    _, _, log = opsd_loss_function(_clip_args(9, None), batch, logits)
+    assert log["keys"] == ["opsd_loss", "opsd_valid_tokens"] and len(log["values"]) == 3
+
+
+def test_pi_only_clip_rejects_a_static_clip(monkeypatch):
+    from miles.backends.training_utils import parallel
+
+    monkeypatch.setattr(parallel, "_parallel_state", Namespace(tp=Namespace(rank=0, size=1, group=None)))
+    logits, batch, _ = _loss_fixture()
+    args = _clip_args(9, 1e-7)
+    args.opsd_token_clip = 0.05
+    with pytest.raises(ValueError, match="static"):
+        opsd_loss_function(args, batch, logits)

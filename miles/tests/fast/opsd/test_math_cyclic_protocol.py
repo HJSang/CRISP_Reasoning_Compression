@@ -140,3 +140,116 @@ def test_launcher_rejects_cyclic_recipe_without_a_cyclic_run(changes):
 
     with pytest.raises(ValueError, match="require a cyclic teacher"):
         ScriptArgs(**changes)
+
+
+def _cyclic_launch(monkeypatch, model_name):
+    from scripts.run_qwen3_4b_opsd_study import ScriptArgs, execute
+
+    monkeypatch.setenv("MILES_SCRIPT_EXTERNAL_RAY", "1")
+    monkeypatch.setenv("RAY_ADDRESS", "http://127.0.0.1:8265")
+    monkeypatch.delenv("WANDB_PROJECT", raising=False)
+    calls = []
+    monkeypatch.setattr(ScriptArgs, "create_backend", lambda _: SimpleNamespace(execute_train=lambda **kw: calls.append(kw)))
+    execute(ScriptArgs(model_name=model_name, run_id="cell", num_rollout=88, evaluation_queue="/queue",
+                       cyclic_teacher_policy="cycle_refresh", cyclic_pi_updates=9, cyclic_opd_updates=2))
+    return calls[0]
+
+
+def test_qwen_models_keep_their_megatron_model_types():
+    from scripts.run_qwen3_4b_opsd_study import _MODELS
+
+    for name in ("Qwen3-1.7B", "Qwen3-4B", "Qwen3-8B"):
+        assert _MODELS[name].megatron_model_type == name.replace("Qwen", "qwen")
+
+
+def test_gemma_cyclic_recipe_changes_only_model_identity_target_budget_and_determinism(monkeypatch):
+    qwen, gemma = (_cyclic_launch(monkeypatch, name) for name in ("Qwen3-4B", "gemma-3-4b-text"))
+    assert (qwen["megatron_model_type"], gemma["megatron_model_type"]) == ("qwen3-4B", "gemma-3-4b-it")
+    assert "--sglang-enable-deterministic-inference" in shlex.split(qwen["train_args"])
+    expected = qwen["train_args"].replace("/Qwen3-4B", "/gemma-3-4b-text").replace(
+        "--opsd-target-cache-gib 8 --opsd-target-microbatch-gib 2", "--opsd-target-cache-gib 9 --opsd-target-microbatch-gib 3"
+    ).replace("--sglang-enable-deterministic-inference ", "")
+    assert gemma["train_args"] == expected != qwen["train_args"]
+    assert {key: value for key, value in gemma.items() if key not in {"train_args", "megatron_model_type"}} == {
+        key: value for key, value in qwen.items() if key not in {"train_args", "megatron_model_type"}
+    }
+
+
+@pytest.mark.parametrize("config", [
+    dict(model_name="gemma-3-4b-text", task="code"),
+    dict(model_name="Qwen3-1.7B", num_rollout=88, evaluation_queue="/queue", cyclic_teacher_policy="cycle_refresh"),
+])
+def test_launcher_rejects_unvalidated_model_task_pairs(config):
+    from scripts.run_qwen3_4b_opsd_study import ScriptArgs
+
+    with pytest.raises(ValueError):
+        ScriptArgs(**config)
+
+
+def test_pi_only_clip_adds_exactly_one_flag_to_the_qwen_8b_cyclic_argv(monkeypatch):
+    from scripts.run_qwen3_4b_opsd_study import ScriptArgs, execute
+
+    monkeypatch.setenv("MILES_SCRIPT_EXTERNAL_RAY", "1")
+    monkeypatch.setenv("RAY_ADDRESS", "http://127.0.0.1:8265")
+    monkeypatch.delenv("WANDB_PROJECT", raising=False)
+    calls = []
+    monkeypatch.setattr(ScriptArgs, "create_backend", lambda _: SimpleNamespace(execute_train=lambda **kw: calls.append(kw)))
+    config = dict(model_name="Qwen3-8B", run_id="cell", num_rollout=88, evaluation_queue="/queue",
+                  cyclic_teacher_policy="cycle_refresh", cyclic_pi_updates=9, cyclic_opd_updates=2)
+    execute(ScriptArgs(**config))
+    execute(ScriptArgs(**config, cyclic_pi_token_clip=1e-7))
+    plain, clipped = (shlex.split(call["train_args"]) for call in calls)
+    assert "--opsd-cyclic-pi-token-clip" not in plain
+    index = clipped.index("--opsd-cyclic-pi-token-clip")
+    assert float(clipped[index + 1]) == 1e-7 and clipped[:index] + clipped[index + 2:] == plain
+    with pytest.raises(ValueError, match="require a cyclic teacher"):
+        ScriptArgs(cyclic_pi_token_clip=1e-7)
+
+
+
+def test_pi_only_and_fixed_teacher_follow_ups_add_only_their_flags(monkeypatch):
+    from scripts.run_qwen3_4b_opsd_study import ScriptArgs, execute
+
+    monkeypatch.setenv("MILES_SCRIPT_EXTERNAL_RAY", "1")
+    monkeypatch.setenv("RAY_ADDRESS", "http://127.0.0.1:8265")
+    monkeypatch.delenv("WANDB_PROJECT", raising=False)
+    calls = []
+    monkeypatch.setattr(ScriptArgs, "create_backend", lambda _: SimpleNamespace(execute_train=lambda **kw: calls.append(kw)))
+    config = dict(model_name="Qwen3-8B", run_id="cell", num_rollout=88, evaluation_queue="/queue", cyclic_pi_updates=9,
+                  cyclic_opd_updates=2, cyclic_pi_token_clip=1e-7, cyclic_teacher_policy="cycle_refresh")
+    execute(ScriptArgs(**config))
+    execute(ScriptArgs(**config | {"cyclic_opd_context": "worked"}))
+    execute(ScriptArgs(**config | {"cyclic_teacher_policy": "fixed_original"}))
+    clipped, pi_only, fixed = (shlex.split(call["train_args"]) for call in calls)
+    flag = pi_only.index("--opsd-cyclic-opd-context")
+    assert pi_only[flag + 1] == "worked" and pi_only[:flag] + pi_only[flag + 2:] == clipped
+    index = clipped.index("--opsd-cyclic-teacher-policy")
+    assert fixed == clipped[:index + 1] + ["fixed_original"] + clipped[index + 2:]
+    with pytest.raises(ValueError):
+        ScriptArgs(cyclic_opd_context="worked")
+    with pytest.raises(ValueError):
+        ScriptArgs(**config | {"cyclic_opd_context": "answer"})
+
+
+def test_thinking_arm_changes_only_its_flags_lengths_and_scaled_target_budgets(monkeypatch):
+    from scripts.run_qwen3_4b_opsd_study import ScriptArgs, execute
+
+    monkeypatch.setenv("MILES_SCRIPT_EXTERNAL_RAY", "1")
+    monkeypatch.setenv("RAY_ADDRESS", "http://127.0.0.1:8265")
+    monkeypatch.delenv("WANDB_PROJECT", raising=False)
+    calls = []
+    monkeypatch.setattr(ScriptArgs, "create_backend", lambda _: SimpleNamespace(execute_train=lambda **kw: calls.append(kw)))
+    config = dict(model_name="Qwen3-8B", run_id="cell", num_rollout=88, evaluation_queue="/queue", cyclic_pi_updates=9,
+                  cyclic_opd_updates=2, cyclic_pi_token_clip=1e-7, cyclic_teacher_policy="cycle_refresh")
+    execute(ScriptArgs(**config))
+    execute(ScriptArgs(**config | dict(thinking=True, rollout_max_response_len=8192, seq_length=10240)))
+    plain, think = (shlex.split(call["train_args"]) for call in calls)
+    flag = think.index("--opsd-thinking")
+    think = think[:flag] + think[flag + 1:]
+    changes = {plain[i]: (plain[i + 1], think[i + 1]) for i in range(len(plain) - 1) if plain[i + 1] != think[i + 1]}
+    assert len(plain) == len(think) and changes == {
+        "--rollout-max-response-len": ("4096", "8192"), "--opsd-target-cache-gib": ("8", "16"),
+        "--opsd-target-microbatch-gib": ("2", "4"), "--seq-length": ("8192", "10240"),
+    }
+    with pytest.raises(ValueError, match="room for the prompt"):
+        ScriptArgs(**config | dict(rollout_max_response_len=8192))

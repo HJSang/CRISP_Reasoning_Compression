@@ -192,3 +192,49 @@ def test_failed_update_cannot_advance_completion_or_hide_a_restarted_scheduler(m
     actor.optimizer.param_groups[0]["lr"] = 1e-6
     with pytest.raises(ValueError, match="parameter-group LR"):
         begin_cyclic_step(actor, _rollout("none"), rollout_id=7, num_optimizer_steps=1)
+
+
+def test_pi_only_token_clip_follows_the_phase_and_is_recorded_only_when_configured(monkeypatch):
+    from miles.utils.opsd_cyclic import cyclic_token_clip
+
+    _mock_reset(monkeypatch)
+    plain = _actor()
+    assert "train/cyclic_token_clip" not in _complete_one(plain, 0)
+    actor = _actor()
+    actor.args.opsd_cyclic_pi_token_clip = 1e-7
+    assert [cyclic_token_clip(actor.args, i) for i in range(11)] == [1e-7] * 7 + [None] * 4
+    records = [_complete_one(actor, i) for i in range(11)]
+    assert [r["train/cyclic_token_clip"] for r in records] == [1e-7] * 7 + [0.0] * 4
+
+
+def _complete_one(actor, rollout_id):
+    step = cyclic_step(actor.args, rollout_id)
+    begin_cyclic_step(actor, _rollout(step.context), rollout_id=rollout_id, num_optimizer_steps=1)
+    actor.opt_param_scheduler.num_steps += 4
+    return complete_cyclic_step(actor, rollout_id=rollout_id)
+
+
+def test_worked_opd_slots_continue_the_pi_phase_with_one_reset_per_cycle(monkeypatch):
+    from miles.utils.opsd_cyclic import cyclic_token_clip
+
+    resets = _mock_reset(monkeypatch)
+    actor = _actor()
+    actor.args.opsd_cyclic_opd_context = "worked"
+    actor.args.opsd_cyclic_pi_token_clip = 1e-7
+    records = []
+    for rollout_id in range(22):
+        step = cyclic_step(actor.args, rollout_id)
+        assert step.context == "worked" and cyclic_token_clip(actor.args, rollout_id) == 1e-7
+        records.append(_complete_one(actor, rollout_id))
+    assert len(resets) == 2  # updates 1 and 12 only; the former OPD starts no longer reset Adam
+    assert [r["train/cyclic_optimizer_updates"] for r in records] == list(range(1, 12)) * 2
+    assert [r["train/cyclic_teacher_refreshed"] for r in records] == ([0] * 10 + [1]) * 2
+    assert {r["train/cyclic_pi_phase"] for r in records} == {1}
+
+
+def test_default_opd_context_keeps_the_original_schedule():
+    args = _args()
+    assert [cyclic_step(args, i).context for i in range(11)] == ["worked"] * 7 + ["none"] * 4
+    assert [cyclic_step(args, i).optimizer_reset for i in range(11)] == [True] + [False] * 6 + [True] + [False] * 3
+    args.opsd_cyclic_opd_context = "none"
+    assert [cyclic_optimizer_updates(args, n) for n in range(1, 12)] == list(range(1, 8)) + list(range(1, 5))

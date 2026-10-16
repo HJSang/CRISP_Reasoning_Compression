@@ -19,7 +19,8 @@ CONFIG_FIELDS = (
     "lr", "min_lr", "lr_decay_iters", "weight_decay", "adam_beta1", "adam_beta2", "adam_eps", "clip_grad",
     "opsd_beta", "opsd_temperature", "opsd_token_clip", "lora_rank",
     "rollout_max_response_len", "rollout_temperature", "rollout_top_p", "rollout_top_k", "opsd_teacher_ema_decay",
-    "opsd_cyclic_pi_updates", "opsd_cyclic_opd_updates",
+    "opsd_cyclic_pi_updates", "opsd_cyclic_opd_updates", "opsd_cyclic_pi_token_clip",
+    "opsd_alpha_max", "opsd_alpha_kl_budget", "opsd_alpha_window",
 )
 CONFIG_CHOICES = {
     "opsd_context": {"none", "answer", "worked", "unrelated", "empty"},
@@ -29,6 +30,12 @@ CONFIG_CHOICES = {
     "opsd_cyclic_teacher_policy": {"fixed_original", "cycle_refresh"},
     "opsd_cyclic_optimizer_policy": {"reset_each_phase", "carry"},
     "opsd_cyclic_lr_schedule": {"constant", "global_linear"},
+    "opsd_cyclic_opd_context": {"none", "worked"},
+    "opsd_cyclic_opd_divergence": {"forward", "reverse"},
+    "opsd_thinking": {True, False},
+    "opsd_alpha_schedule": {"kl_budget", "per_update"},
+    "opsd_eval_schedule": {"phase", "cycle_ends"},
+    "opsd_alpha_eos_anchor": {True, False},
 }
 METRIC_FIELDS = {
     "train/step", "train/opsd_loss", "train/opsd_valid_tokens", "train/grad_norm",
@@ -42,6 +49,14 @@ METRIC_FIELDS = {
     "train/cyclic_cycle", "train/cyclic_pi_phase", "train/cyclic_optimizer_reset",
     "train/cyclic_teacher_source_update", "train/cyclic_teacher_refreshed", "train/cyclic_completed_updates",
     "train/cyclic_optimizer_updates", "train/cyclic_applied_lr", "train/cyclic_next_lr",
+    "train/opsd_unclipped_loss", "train/opsd_token_clip", "train/cyclic_token_clip",
+    "train/opsd_forward_kl", "train/opsd_reverse_kl",
+    "train/alpha_epsilon", "train/alpha_mean", "train/alpha_p10", "train/alpha_p50", "train/alpha_p90",
+    "train/alpha_below_max_share", "train/alpha_kl_target_reference", "train/alpha_kl_privileged_reference",
+    "train/alpha_eos_target_prob", "train/alpha_eos_privileged_prob", "train/alpha_eos_target_prob_final",
+    "train/alpha_eos_privileged_prob_final", "train/alpha_train_accuracy", "train/alpha_next_epsilon",
+    "train/alpha_teacher_source_update", "train/alpha_window_end", "train/alpha_window_accuracy",
+    "train/alpha_annealed", "train/alpha_refreshed", "train/alpha_value",
 }
 EVAL_FIELDS = (
     "avg_at_8", "completions", "cap_hit_fraction", "parse_failure_fraction",
@@ -56,27 +71,109 @@ def run_name(
     cyclic_teacher_policy: str | None = None, cyclic_pi_updates: int | None = None,
     cyclic_opd_updates: int | None = None, planned_updates: int | None = None,
     cyclic_optimizer_policy: str = "reset_each_phase", cyclic_lr_schedule: str = "constant",
+    pi_token_clip: float | None = None, cyclic_opd_context: str = "none",
+    thinking: bool = False, rollout_max_response_len: int | None = None,
+    alpha_schedule: str | None = None, alpha_kl_budget: float | None = None, alpha_eos_anchor: bool = False,
+    alpha_values: list[float] | None = None, opd_divergence: str = "forward",
 ) -> str:
     """Describe the recipe without exposing arbitrary group names or local paths."""
+    square = [1.0 if update % 11 < 9 else 0.0 for update in range(88)]
+    mechanism = re.fullmatch(
+        r"mechanism-tests-v1-qwen3-4b-(square|fixedteacher|pionly|square-revkl-opd)-u88-s(13[789])-r1", group)
+    if group.startswith("mechanism-tests-"):
+        # Each mechanism test changes one factor of the square dose arm: seed, fixed teacher, PI-only alpha or
+        # reverse-KL OPD updates.
+        arm, run_seed = mechanism.groups() if mechanism else (None, None)
+        expected = {"square": (square, "cycle_refresh", {138, 139}), "fixedteacher": (square, "fixed_original", {137}),
+                    "pionly": ([1.0] * 88, "cycle_refresh", {137}),
+                    "square-revkl-opd": (square, "cycle_refresh", {137})}.get(arm)
+        if (expected is None or alpha_schedule != "per_update"
+                or opd_divergence != ("reverse" if arm == "square-revkl-opd" else "forward") or list(alpha_values or []) != expected[0]
+                or cyclic_teacher_policy != expected[1] or seed not in expected[2] or int(run_seed) != seed
+                or planned_updates != 88 or target != "frozen" or context != "worked" or task != "math"
+                or (cyclic_pi_updates, cyclic_opd_updates) != (9, 2) or cyclic_optimizer_policy != "reset_each_phase"
+                or cyclic_lr_schedule != "constant" or pi_token_clip is not None or thinking or ema_decay is not None):
+            raise ValueError("Mechanism-test run name disagrees with its reviewed recipe")
+        label = {"square": "square α (PI9/OPD2)", "fixedteacher": "square α, fixed original teacher",
+                 "pionly": "PI-only α=1 on all updates, Σα=88",
+                 "square-revkl-opd": "square α, reverse-KL OPD updates"}[arm]
+        return (f"Qwen3-4B | math | mechanism test: {label} | refresh layout every 11 | Adam reset at 9/2 positions"
+                f" | constant LR | seed {seed} | non-thinking | attempt 1")
+    if opd_divergence != "forward":
+        raise ValueError("Only the reverse-KL mechanism test may change the OPD divergence")
+    dose = re.fullmatch(r"dose-schedule-v1-qwen3-4b-(square|constant|shuffled|block)-u88-s137-r1", group)
+    if alpha_schedule == "per_update" or group.startswith("dose-schedule-"):
+        arm = dose.group(1) if dose else None
+        values = list(alpha_values or [])
+        expected = {"square": values == square, "constant": values == [9 / 11] * 88,
+                    "block": values == [1.0] * 72 + [0.0] * 16,
+                    "shuffled": sorted(values) == sorted(square) and values not in (square, [1.0] * 72 + [0.0] * 16)}
+        if (arm is None or alpha_schedule != "per_update" or not expected[arm] or abs(sum(values) - 72) > 1e-6
+                or seed != 137 or planned_updates != 88 or target != "frozen" or context != "worked" or task != "math"
+                or cyclic_teacher_policy != "cycle_refresh" or (cyclic_pi_updates, cyclic_opd_updates) != (9, 2)
+                or cyclic_optimizer_policy != "reset_each_phase" or cyclic_lr_schedule != "constant"
+                or pi_token_clip is not None or thinking or ema_decay is not None):
+            raise ValueError("Dose-vs-schedule run name disagrees with its reviewed recipe")
+        return (f"Qwen3-4B | math | dose-vs-schedule: {arm}, Σα=72 | refresh every 11 | Adam reset at 9/2 positions"
+                " | constant LR | seed 137 | non-thinking | attempt 1")
+    alpha = re.fullmatch(r"mathalpha-v1-(qwen3-8b|gemma3-4b-text)-klbudget(p95)?-eos-gated-u88-s137-r1", group)
+    if alpha_schedule is not None or group.startswith("mathalpha-"):
+        if (alpha is None or alpha_schedule != "kl_budget" or not alpha_eos_anchor or alpha_kl_budget is None
+                or not alpha_kl_budget > 0 or seed != 137 or planned_updates != 88 or target != "frozen"
+                or context != "worked" or task != "math" or ema_decay is not None or cyclic_teacher_policy is not None
+                or pi_token_clip is not None or thinking):
+            raise ValueError("Alpha run name disagrees with its reviewed recipe")
+        label = {"qwen3-8b": "Qwen3-8B", "gemma3-4b-text": "Gemma3-4B-text"}[alpha.group(1)]
+        # The default budget is the calibration median; the p95 variant names its tail budget.
+        budget = f"ε0=p95 {alpha_kl_budget:.3g}" if alpha.group(2) else f"epsilon0 {alpha_kl_budget:.3g}"
+        return (f"{label} | math | KL-budgeted alpha, eos-anchored, gated refresh | {budget}"
+                " | 88 updates | constant LR | seed 137 | non-thinking | attempt 1")
     if group.startswith("mathphases-"):
         phase = re.fullmatch(
-            r"mathphases(-ready)?-v1-qwen3-(4b|8b)-refresh-pi(3|5|7|9)-opd(8|6|4|2)-u(22|88)-reset-constant-s137-r1", group
+            r"mathphases(-ready)?-v1-(qwen3-4b|qwen3-8b|gemma3-4b-text)(-pass0p2c16k|-piclip1e7(?:-pionly|-think)?)?"
+            r"-(refresh|fixed)-pi(3|5|7|9)-opd(8|6|4|2)-u(22|88)-reset-constant-s137-r1",
+            group,
         )
         if phase is None:
             raise ValueError("Phase study requires a recognized neutral run identifier")
-        readiness, size, pi, opd, horizon = phase.groups()
+        readiness, model, variant, teacher, pi, opd, horizon = phase.groups()
+        filtered, clipped = variant == "-pass0p2c16k", (variant or "").startswith("-piclip1e7")
+        pi_only = variant == "-piclip1e7-pionly"
+        # The thinking arm renders thinking prefixes, samples 8192-token rollouts and keeps the refresh teacher.
+        think = variant == "-piclip1e7-think"
+        allowed_thinking = (
+            (thinking and rollout_max_response_len == 8192 and teacher == "refresh") if think else not thinking
+        )
+        # Only the clipped Qwen3-8B follow-ups vary the teacher (fixed original) or replace OPD slots by PI.
+        expected_teacher = "fixed_original" if teacher == "fixed" else "cycle_refresh"
+        allowed_variant = (cyclic_opd_context == ("worked" if pi_only else "none")
+                           and (teacher == "refresh" or (clipped and not pi_only)))
         expected_horizon = 22 if readiness else 88
-        allowed_ready = (size, int(pi), int(opd)) in {("4b", 3, 8), ("8b", 9, 2)}
+        allowed_ready = (model, int(pi), int(opd)) in {("qwen3-4b", 3, 8), ("qwen3-8b", 9, 2)}
+        # Gemma joins the phase study as one PI9/OPD2 scientific arm only.
+        allowed_gemma = model != "gemma3-4b-text" or (not readiness and (int(pi), int(opd)) == (9, 2))
+        # The difficulty-filtered set (original Gemma pass rate > 0.2 at a 16k cap) exists for Gemma only.
+        allowed_gemma = allowed_gemma and (not filtered or model == "gemma3-4b-text")
+        # The PI-only point-wise clip arm is the Qwen3-8B PI9/OPD2 scientific run at clip 1e-7.
+        allowed_clip = (pi_token_clip == 1e-7 and model == "qwen3-8b" and not readiness and allowed_variant
+                        and (int(pi), int(opd)) == (9, 2)) if clipped else pi_token_clip is None and allowed_variant
         counts = (cyclic_pi_updates, cyclic_opd_updates, planned_updates, seed)
         if (any(type(value) is not int for value in counts)
                 or counts != (int(pi), int(opd), expected_horizon, 137) or int(pi) + int(opd) != 11
                 or int(horizon) != expected_horizon or (readiness and not allowed_ready)
+                or not allowed_gemma or not allowed_clip or not allowed_thinking
                 or target != "frozen" or context != "worked" or task != "math" or ema_decay is not None
-                or cyclic_teacher_policy != "cycle_refresh" or cyclic_optimizer_policy != "reset_each_phase"
+                or cyclic_teacher_policy != expected_teacher or cyclic_optimizer_policy != "reset_each_phase"
                 or cyclic_lr_schedule != "constant"):
             raise ValueError("Phase run name disagrees with its finite reviewed recipe")
-        return (f"Qwen3-{size.upper()} | math | cycle-refreshed teacher | PI{pi} → OPD{opd} × {expected_horizon // 11}"
-                " | fresh Adam per phase | constant LR | seed 137 | non-thinking | attempt 1"
+        label = {"qwen3-4b": "Qwen3-4B", "qwen3-8b": "Qwen3-8B", "gemma3-4b-text": "Gemma3-4B-text"}[model]
+        data = " | difficulty-filtered p>0.2" if filtered else ""
+        clip = " | PI-only pointwise clip 1e-7" if clipped else ""
+        teacher_label = "fixed original teacher" if teacher == "fixed" else "cycle-refreshed teacher"
+        mode = "thinking-mode, rollout 8k, eval 30k" if think else "non-thinking"
+        schedule = f"PI{pi} → PI{opd} (OPD slots replaced by clipped PI)" if pi_only else f"PI{pi} → OPD{opd}"
+        return (f"{label} | math{data} | {teacher_label} | {schedule} × {expected_horizon // 11}"
+                f" | fresh Adam per phase | constant LR{clip} | seed 137 | {mode} | attempt 1"
                 + (" | phase readiness" if readiness else " | phase study"))
     cyclic = re.fullmatch(
         r"mathcycles-qwen3-(4b|8b)-(fixed|refresh)(?:-(reset|carry)-(constant|linear)(-ready)?)?-s([0-9]+)-r([0-9]+)", group

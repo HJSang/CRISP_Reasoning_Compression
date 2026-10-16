@@ -96,11 +96,39 @@ def test_eval_preserves_token_ids_budget_and_distinct_draw_seeds(monkeypatch):
         assert all(payload["sampling_params"][key] == value for key, value in sampling.items())
 
 
-def test_thinking_enabled_plan_fails_before_model_or_network_access(tmp_path):
+def test_privileged_plan_fails_before_model_or_network_access(tmp_path):
     plan = tmp_path / "plan.json"
-    plan.write_text(json.dumps({"evaluation": {"thinking": True, "pi": False, "samples_per_question": 8}}))
-    with pytest.raises(ValueError, match="non-thinking"):
+    plan.write_text(json.dumps({"evaluation": {"thinking": True, "pi": True, "samples_per_question": 8}}))
+    with pytest.raises(ValueError, match="unprivileged"):
         asyncio.run(evaluator._evaluate(Namespace(plan=plan, responses=8)))
+
+
+@pytest.mark.parametrize("thinking,text,expected,parse_failure", [
+    (False, "draft \\boxed{3} ... final \\boxed{4}", "4", False),
+    (True, "<think>try \\boxed{3}</think> so \\boxed{4}", "4", False),
+    (True, "<think>try \\boxed{4} then 3</think> The answer is three.", None, True),
+    (True, "<think>still thinking \\boxed{4}", None, True),
+])
+def test_thinking_plans_grade_only_the_text_after_the_last_think_block(thinking, text, expected, parse_failure):
+    row = {"text": text, "dataset": "Math validation"}
+    evaluator._grade_one(row, "4", thinking=thinking)
+    assert (row["extracted_answer"], row["parse_failure"], row["correct"]) == (expected, parse_failure, expected == "4")
+
+
+def test_thinking_prefixes_render_both_student_and_teacher_with_the_thinking_template():
+    seen = []
+
+    class RecordingTokenizer:
+        def apply_chat_template(self, messages, *, tokenize, add_generation_prompt, enable_thinking):
+            seen.append(enable_thinking)
+            return messages[0]["content"]
+
+        def encode(self, text, *, add_special_tokens):
+            return [len(text)]
+
+    make_study_prefixes(RecordingTokenizer(), problem="Q", context="worked", thinking=True)
+    make_study_prefixes(RecordingTokenizer(), problem="Q", context="worked")
+    assert seen == [True, True, False, False]
 
 
 @pytest.mark.parametrize("reported", ["expected", "stale"])
@@ -162,7 +190,7 @@ def test_reloaded_checkpoint_retains_base_server_configuration(monkeypatch, tmp_
     monkeypatch.setattr(evaluator, "_pin_full_checkpoint", pin)
     monkeypatch.setattr(evaluator, "_verify_full_versions", verify)
     monkeypatch.setattr(evaluator, "_generate_rows", AsyncMock(return_value=[]))
-    monkeypatch.setattr(evaluator, "_grade", lambda *args: None)
+    monkeypatch.setattr(evaluator, "_grade", lambda *args, **kwargs: None)
     monkeypatch.setattr(evaluator, "_save_results", lambda *args: None)
     args = Namespace(
         plan=plan,

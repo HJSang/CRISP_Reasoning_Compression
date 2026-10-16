@@ -14,6 +14,7 @@ from miles.backends.megatron_utils.lora.utils import is_lora_enabled, lora_rollo
 from miles.backends.megatron_utils.opsd import (
     initialize_ema, save_ema_source, score_teacher, verify_teacher_base, zero_teacher_adapters,
 )
+from miles.backends.megatron_utils.opsd_alpha import complete_alpha_step, complete_per_update_step, initialize_alpha
 from miles.backends.megatron_utils.opsd_cyclic import begin_cyclic_step, complete_cyclic_step, initialize_cyclic
 from miles.backends.megatron_utils.rematerialize_utils import build_main_cast_context
 from miles.backends.megatron_utils.update_weight.hf_weight_iterator import get_hf_weight_iterator
@@ -51,7 +52,7 @@ from miles.utils.ft_utils.indep_dp import IndepDPInfo
 from miles.utils.lora.utils import build_lora_config, is_multi_lora_enabled
 from miles.utils.memory_utils import clear_memory, print_memory
 from miles.utils.object_store import StoreObjectRef, ValueSpec
-from miles.utils.opsd_cyclic import cyclic_evaluation_suites
+from miles.utils.opsd_cyclic import scheduled_evaluation_suites
 from miles.utils.reloadable_process_group import destroy_process_groups, monkey_patch_torch_dist, reload_process_groups
 from miles.utils.replay_base import all_replay_managers, routing_replay_manager
 from miles.utils.test_utils.ft_test_actions import FTTestActionActorExecutor
@@ -439,6 +440,7 @@ class MegatronTrainRayActor(TrainRayActor):
                 verify_teacher_base(self.weights_backuper, full_parameter=not is_lora_enabled(self.args))
                 initialize_ema(self)
                 initialize_cyclic(self)
+                initialize_alpha(self)
 
         if self.args.keep_old_actor:
             # Load old_actor checkpoint
@@ -821,6 +823,15 @@ class MegatronTrainRayActor(TrainRayActor):
                     logger.info("OPSD cyclic: %s", metrics)
                     log(self.args, metrics, step_key="train/step")
 
+            if getattr(self, "opsd_alpha_state", None) is not None or (
+                getattr(self.args, "opsd_alpha_schedule", None) == "per_update"
+            ):
+                complete = complete_alpha_step if self.opsd_alpha_state is not None else complete_per_update_step
+                metrics = complete(self, rollout_id=rollout_id, rollout_data=rollout_data)
+                if is_first_replica_megatron_main_rank():
+                    logger.info("OPSD alpha: %s", metrics)
+                    log(self.args, metrics, step_key="train/step")
+
             if self.opsd_ema is not None:
                 self.opsd_ema.update(self.weights_backuper.get("actor"))
                 self.opsd_ema.publish(self.weights_backuper.get("ema_teacher"))
@@ -858,10 +869,10 @@ class MegatronTrainRayActor(TrainRayActor):
         if self.args.debug_rollout_only:
             return
 
-        if getattr(self.args, "opsd_cyclic_teacher_policy", None) is not None and not cyclic_evaluation_suites(
-            rollout_id + 1, planned_updates=self.args.num_rollout,
-            pi_updates=self.args.opsd_cyclic_pi_updates, opd_updates=self.args.opsd_cyclic_opd_updates,
-        ):
+        scheduled = getattr(self.args, "opsd_cyclic_teacher_policy", None) is not None or (
+            getattr(self.args, "opsd_alpha_schedule", None) is not None
+        )
+        if scheduled and not scheduled_evaluation_suites(self.args, rollout_id + 1):
             return
 
         self._finalize_pending_async_save()

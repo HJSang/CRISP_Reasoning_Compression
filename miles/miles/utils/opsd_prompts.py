@@ -58,14 +58,17 @@ def _encode_prefix(tokenizer, content: str, *, thinking: bool) -> tuple[int, ...
     return tuple(tokenizer.encode(text, add_special_tokens=False))
 
 
-def make_study_prefixes(tokenizer, *, problem: str, context: str | None, task: str = "math") -> PairedPrefixes:
-    """Matched non-thinking prefixes with a neutral wrapper for every PI arm.
+def make_study_prefixes(
+    tokenizer, *, problem: str, context: str | None, task: str = "math", thinking: bool = False
+) -> PairedPrefixes:
+    """Matched prefixes with a neutral wrapper for every PI arm; non-thinking unless requested.
 
     None means the exact no-PI student prefix; an empty string keeps the wrapper
     for the instruction/position diagnostic. Response IDs are appended by callers.
+    Thinking mode applies to student and teacher alike so both condition on one template.
     """
     instruction = _TASK_INSTRUCTIONS[task]
-    student = _encode_prefix(tokenizer, f"Problem: {problem}\n\n{instruction}", thinking=False)
+    student = _encode_prefix(tokenizer, f"Problem: {problem}\n\n{instruction}", thinking=thinking)
     if context is None:
         return PairedPrefixes(student_ids=student, teacher_ids=student)
     message = (
@@ -73,7 +76,7 @@ def make_study_prefixes(tokenizer, *, problem: str, context: str | None, task: s
         f"=== Context Begin ===\n{context}\n=== Context End ===\n\n"
         f"Solve the problem independently using any relevant information above.\n{instruction}"
     )
-    return PairedPrefixes(student_ids=student, teacher_ids=_encode_prefix(tokenizer, message, thinking=False))
+    return PairedPrefixes(student_ids=student, teacher_ids=_encode_prefix(tokenizer, message, thinking=thinking))
 
 
 def validate_response_ids(*, tokens, student_prefix, response_length: int) -> None:
