@@ -1,9 +1,12 @@
-"""Full-parameter, non-thinking dense Qwen3 and Gemma 3 OPSD study and capacity smoke runs.
+"""Full-parameter, non-thinking dense Qwen3, Gemma 3 and Olmo 3 OPSD study and capacity smoke runs.
 
 Requires a pinned local base checkpoint, filtered study JSONL, and an isolated
 Ray cluster. The effective batch remains four when tuning microbatch size.
 Gemma 3 needs a text-only Gemma3ForCausalLM checkpoint extracted from
 google/gemma-3-4b-it (config, safetensors, tokenizer and chat template).
+Olmo 3 uses the allenai/Olmo-3-7B-Instruct checkpoint as published; SGLang serves it
+with its Olmo 2 implementation, which already handles the Olmo 3 sliding windows and
+full-attention-only YaRN.
 Evaluation workers consume immutable full HF checkpoints separately. Previous
 LoRA capacity measurements do not validate this full-parameter recipe.
 Set WANDB_ENTITY and WANDB_PROJECT after authenticating the SDK on every worker
@@ -20,8 +23,9 @@ Args:
   --save-checkpoints: Opt in to recovery saves; otherwise only temporary eval snapshots.
   --snapshot-interval: Export interval; seven for a seven-update warm-up, one for branches.
   --retain-final-snapshot: Keep the final HF snapshot until paired branches have consumed it.
-  --model-name: Qwen3-1.7B, Qwen3-4B, Qwen3-8B, or gemma-3-4b-text (math only); the
-      legacy entrypoint name stays stable. The cyclic screen accepts Qwen3-4B/8B and gemma-3-4b-text.
+  --model-name: Qwen3-1.7B, Qwen3-4B, Qwen3-8B, gemma-3-4b-text or Olmo-3-7B-Instruct (math only); the
+      legacy entrypoint name stays stable. The cyclic screen accepts Qwen3-4B/8B, gemma-3-4b-text and
+      Olmo-3-7B-Instruct. Olmo 3 has no thinking mode, so --thinking is rejected for it.
       Gemma rollouts run without SGLang deterministic inference (wrong log-probs past 2048 tokens).
   --task: Math or code prompt contract.
   --teacher-ema-decay / --ema-source: Optional EMA policy and its matched FP32 warm-up state.
@@ -57,7 +61,7 @@ import typer
 
 import miles.utils.external_utils.command_utils as U
 
-_MODEL_NAMES = Literal["Qwen3-1.7B", "Qwen3-4B", "Qwen3-8B", "gemma-3-4b-text"]
+_MODEL_NAMES = Literal["Qwen3-1.7B", "Qwen3-4B", "Qwen3-8B", "gemma-3-4b-text", "Olmo-3-7B-Instruct"]
 
 
 @dataclass(frozen=True)
@@ -71,6 +75,10 @@ class _Model:
     deterministic_rollout: bool = True
     # Alpha targets stage PI, no-PI and combined distributions on CPU (four response-sized tensors).
     alpha_staging_gib: int = 24
+    # Whether the chat template has an enable_thinking switch.
+    thinking_template: bool = True
+    # Model-specific SGLang server flags.
+    sglang_args: str = ""
 
 
 _MODELS: dict[str, _Model] = {
@@ -83,6 +91,13 @@ _MODELS: dict[str, _Model] = {
     "gemma-3-4b-text": _Model(
         "gemma-3-4b-it", tasks=("math",), cyclic_tasks=("math",), target_cache_gib=9,
         target_microbatch_gib_per_sample=3, deterministic_rollout=False, alpha_staging_gib=40,
+    ),
+    # Published checkpoint, unchanged. SGLang registers no Olmo3ForCausalLM; its Olmo2 model
+    # implements Olmo 3 (sliding windows from layer_types, YaRN on full-attention layers only).
+    # The 100278-token vocabulary keeps the Qwen3 target budgets.
+    "Olmo-3-7B-Instruct": _Model(
+        "olmo-3-7b-instruct", tasks=("math",), cyclic_tasks=("math",), thinking_template=False,
+        sglang_args="--sglang-json-model-override-args '{\"architectures\": [\"Olmo2ForCausalLM\"]}' ",
     ),
 }
 
@@ -171,6 +186,8 @@ class ScriptArgs(U.ExecuteTrainConfig):
     def __post_init__(self):
         if self.model_name not in _MODELS or self.task not in self.model.tasks:
             raise ValueError("Use a supported model and one of its study tasks")
+        if self.thinking and not self.model.thinking_template:
+            raise ValueError("This model's chat template has no thinking mode")
         if not 0 < self.rollout_max_response_len < self.seq_length:
             raise ValueError("The response cap must leave room for the prompt inside --seq-length")
         if self.num_nodes != 1 or self.num_gpus_per_node != 2:
@@ -238,7 +255,7 @@ class ScriptArgs(U.ExecuteTrainConfig):
         if self.num_rollout % (self.cyclic_pi_updates + self.cyclic_opd_updates):
             raise ValueError("A cyclic job must end after a complete PI/OPD cycle")
         if self.task not in self.model.cyclic_tasks:
-            raise ValueError("The cyclic screen supports Qwen3 4B/8B and Gemma 3 4B math only")
+            raise ValueError("The cyclic screen supports Qwen3 4B/8B, Gemma 3 4B and Olmo 3 7B math only")
         if self.context != "worked" or self.target != "frozen" or self.micro_batch_size != 1:
             raise ValueError("Cyclic training requires worked/frozen launch context and microbatch one")
         if self.teacher_ema_decay is not None or self.ema_source is not None or self.replay_path is not None:
@@ -355,6 +372,7 @@ def execute(args: ScriptArgs):
         "--rollout-num-gpus-per-engine 1 --sglang-mem-fraction-static 0.4 "
         f"{deterministic}--sglang-sampling-backend pytorch "
         "--sglang-cuda-graph-max-bs-decode 4 --sglang-max-running-requests 4 "
+        f"{args.model.sglang_args}"
     )
     misc = (
         f"--seed {args.seed} --attention-dropout 0 --hidden-dropout 0 "
