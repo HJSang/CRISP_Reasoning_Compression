@@ -76,3 +76,8 @@ try:
     from . import nemotron_h  # noqa: F401
 except Exception as _e:  # pragma: no cover - defensive
     logger.warning("miles nemotron_h plugin failed to load: %s", _e)
+
+try:
+    from . import olmo3  # noqa: F401
+except Exception as _e:  # pragma: no cover - defensive
+    logger.warning("miles olmo3 plugin failed to load: %s", _e)
