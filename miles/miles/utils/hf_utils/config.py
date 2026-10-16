@@ -138,6 +138,19 @@ def is_dsa(hf_config) -> bool:
     return getattr(hf_config, "model_type", None) in ("deepseek_v32", "glm_moe_dsa", "glm5_next")
 
 
+def global_rope_theta(rope_parameters: dict) -> float | None:
+    """The rope base Megatron's --rotary-base describes, from transformers>=5 rope_parameters.
+
+    Gemma 3/4 nest one entry per attention type; the full-attention entry is the
+    global base, while the sliding-window base is a separate bridge-provided value.
+    """
+    if "rope_theta" in rope_parameters:
+        return rope_parameters["rope_theta"]
+    nested = {key: value for key, value in rope_parameters.items() if isinstance(value, dict) and "rope_theta" in value}
+    entry = nested.get("full_attention") or next(iter(nested.values()), None)
+    return None if entry is None else entry["rope_theta"]
+
+
 # Written by HF exports after all ranks finish, so consumers can tell finished from partial.
 HF_EXPORT_COMPLETE_MARKER = ".complete"
 

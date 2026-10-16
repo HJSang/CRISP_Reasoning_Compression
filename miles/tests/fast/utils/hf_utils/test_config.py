@@ -147,3 +147,26 @@ class TestDeepseekV32Alias:
             f"{type(cfg).__name__} not registered with AutoModelForCausalLM — "
             f"AutoModelForCausalLM.from_config(cfg) will raise ValueError."
         )
+
+
+class TestGlobalRopeTheta:
+    def test_flat_rope_parameters_return_their_base(self):
+        from miles.utils.hf_utils.config import global_rope_theta
+
+        assert global_rope_theta({"rope_type": "default", "rope_theta": 1_000_000.0}) == 1_000_000.0
+
+    def test_per_attention_type_parameters_return_the_full_attention_base(self):
+        """Gemma 3 lists the sliding (local) base first; --rotary-base is the global one."""
+        from miles.utils.hf_utils.config import global_rope_theta
+
+        gemma3 = {
+            "sliding_attention": {"rope_type": "default", "rope_theta": 10000.0},
+            "full_attention": {"rope_type": "linear", "factor": 8.0, "rope_theta": 1000000.0},
+        }
+        assert global_rope_theta(gemma3) == 1_000_000.0
+
+    def test_unnamed_nested_parameters_fall_back_to_the_first_base(self):
+        from miles.utils.hf_utils.config import global_rope_theta
+
+        assert global_rope_theta({"a": {"rope_theta": 5.0}, "b": {"rope_theta": 7.0}}) == 5.0
+        assert global_rope_theta({"rope_type": "default"}) is None

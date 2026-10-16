@@ -28,7 +28,7 @@ from miles.utils.eval_config import EvalDatasetConfig, build_eval_dataset_config
 from miles.utils.file_arg_utils import resolve_file_arg
 from miles.utils.ft_utils.health_checker import SimpleHealthCheckerConfig
 from miles.utils.function_registry import load_function
-from miles.utils.hf_utils.config import is_dsa, load_hf_config
+from miles.utils.hf_utils.config import global_rope_theta, is_dsa, load_hf_config
 from miles.utils.logging_utils import configure_logger_raw
 from miles.utils.lora.arguments import add_lora_arguments, validate_lora_args
 from miles.utils.lora.utils import is_lora_enabled
@@ -4083,14 +4083,9 @@ def hf_validate_args(args, hf_config):
         hf_config = hf_config.text_config
 
     if hasattr(hf_config, "rope_parameters") and isinstance(hf_config.rope_parameters, dict):
-        if "rope_theta" in hf_config.rope_parameters:
-            hf_config.rope_theta = hf_config.rope_parameters["rope_theta"]
-        else:
-            # Gemma-4 nests rope_theta per attention type; take the first.
-            for _entry in hf_config.rope_parameters.values():
-                if isinstance(_entry, dict) and "rope_theta" in _entry:
-                    hf_config.rope_theta = _entry["rope_theta"]
-                    break
+        rope_theta = global_rope_theta(hf_config.rope_parameters)
+        if rope_theta is not None:
+            hf_config.rope_theta = rope_theta
 
     model_name = (args.model_name or "").lower().replace("-", "").replace("_", "")
     if (hf_config.model_type == "deepseek_v4" or "deepseekv4" in model_name) and args.context_parallel_size > 1:
