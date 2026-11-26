@@ -47,7 +47,7 @@ Megatron-LM at `/root/Megatron-LM`. Refresh the editable install so you run the
 latest main:
 
 ```bash
-cd /root/miles && git pull && pip install -e . --no-deps
+cd /root/miles && git pull && pip install -e . --no-deps && pip install -e packages/miles-dashboard --no-deps
 ```
 
 **Everything from here on runs inside the container.**
@@ -105,14 +105,14 @@ Once the engines warm up and the first rollout completes, the log settles into
 per-rollout metric lines (values illustrative, keys abridged):
 
 ```text
-perf 0: {'perf/rollout_time': 98.6, ...}
-rollout 0: {'rollout/raw_reward': 0.32, 'rollout/log_probs': -0.27, ...}
+perf 0: {'rollout/raw_reward': 0.32, 'perf/rollout_time': 98.6, ...}
+rollout 0: {'rollout/raw_reward_filtered': 0.32, 'rollout/log_probs': -0.27, ...}
 step 0: {'train/loss': 0.0021, 'train/pg_loss': 0.0018, 'train/grad_norm': 0.62, ...}
 perf 0: {'perf/train_wait_time': 101.2, 'perf/actor_train_time': 41.3, ...}
 ```
 
-`rollout/raw_reward` is the number to watch: the mean reward of the freshly scored
-responses, drifting upward as the policy improves. You have a live RL run.
+`rollout/raw_reward` is the number to watch: the mean reward before dynamic
+sampling filters, including the groups they drop. You have a live RL run.
 
 ## What's happening
 
@@ -203,17 +203,3 @@ size 256.
 - [Models](/models/index) — recipes for Qwen3.5, GLM5.2, DeepSeek V4, Kimi K2.6, and more.
 
 If you hit issues, feel free to open an issue on [GitHub](https://github.com/radixark/miles/issues).
-
-## CRISP OPSD correctness pilot
-
-This vendored tree adds `scripts/run_qwen3_4b_opsd.py` for the bounded frozen-base
-OPSD pilot. Read the [HTML implementation and validation report](https://github.com/HJSang/CRISP_Reasoning_Compression/blob/main/docs/opsd-implementation-design.html#implementation-status)
-for paired-input format, target-memory budgets, command examples and unvalidated
-reproduction gates. The launcher defaults to two updates; the full study requires
-a separate reviewed plan. Prepare the pinned, deduplicated 32/8 pilot split with
-`tools/opsd/prepare_pilot.py`; both prefixes must fit the total context budget.
-Training/sampling seeds default to 1234/42. Each update saves a checkpoint and
-raw rollout token tapes under the run's output directory; keep that directory
-outside the public checkout. The launcher stops its submitted job when interrupted.
-With `MILES_SCRIPT_EXTERNAL_RAY=1`, cluster and node cleanup remain the external
-owner's responsibility; use an isolated allocation with no GPU overlap.

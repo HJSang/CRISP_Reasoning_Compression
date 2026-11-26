@@ -1,13 +1,14 @@
 import logging
 import os
 from copy import deepcopy
-from pathlib import Path
 
 import wandb
 from wandb.sdk.lib.runid import generate_id
 
+from miles.utils.args.utils import config_values
+from miles.utils.audit_utils.config_snapshot.dumper import ConfigSnapshotDumper
+from miles.utils.audit_utils.config_snapshot.enabled import SNAPSHOT_TESTING_ENABLED
 from miles.utils.env_report.launcher_report import read_launcher_report
-from miles.utils.tracking_utils import opsd_wandb
 
 logger = logging.getLogger(__name__)
 
@@ -50,13 +51,10 @@ def init_wandb_primary(args):
         wandb.login(key=args.wandb_key, host=args.wandb_host)
 
     # Prepare wandb init parameters
-    # add random 6 length string with characters
-    if args.wandb_random_suffix:
-        group = args.wandb_group + "_" + generate_id()
-        run_name = f"{group}-RANK_{args.rank}"
-    else:
-        group = args.wandb_group
-        run_name = args.wandb_group
+    # add random 6 length string with characters; without a group there is nothing to suffix
+    suffixed = args.wandb_random_suffix and args.wandb_group is not None
+    group = f"{args.wandb_group}_{generate_id()}" if suffixed else args.wandb_group
+    run_name = args.wandb_exp_name or (f"{group}-RANK_0" if suffixed else group)
 
     # Prepare wandb init parameters
     init_kwargs = {
@@ -82,45 +80,18 @@ def init_wandb_primary(args):
         init_kwargs["dir"] = args.wandb_dir
         logger.info(f"W&B logs will be stored in: {args.wandb_dir}")
 
-    if getattr(args, "wandb_opsd_profile", False):
-        init_kwargs["settings"] = opsd_wandb.settings(primary=True, mode="offline" if offline else "shared")
-        init_kwargs["name"] = opsd_wandb.run_name(
-            target=args.opsd_target, context=args.opsd_context, seed=args.seed, group=args.wandb_group,
-            task=getattr(args, "opsd_task", "math"), ema_decay=getattr(args, "opsd_teacher_ema_decay", None),
-            cyclic_teacher_policy=getattr(args, "opsd_cyclic_teacher_policy", None),
-            cyclic_pi_updates=getattr(args, "opsd_cyclic_pi_updates", None),
-            cyclic_opd_updates=getattr(args, "opsd_cyclic_opd_updates", None),
-            planned_updates=getattr(args, "num_rollout", None),
-            cyclic_optimizer_policy=getattr(args, "opsd_cyclic_optimizer_policy", "reset_each_phase"),
-            cyclic_lr_schedule=getattr(args, "opsd_cyclic_lr_schedule", "constant"),
-            pi_token_clip=getattr(args, "opsd_cyclic_pi_token_clip", None),
-            cyclic_opd_context=getattr(args, "opsd_cyclic_opd_context", "none"),
-            thinking=getattr(args, "opsd_thinking", False),
-            rollout_max_response_len=getattr(args, "rollout_max_response_len", None),
-            alpha_schedule=getattr(args, "opsd_alpha_schedule", None),
-            alpha_kl_budget=getattr(args, "opsd_alpha_kl_budget", None),
-            alpha_eos_anchor=getattr(args, "opsd_alpha_eos_anchor", False),
-            alpha_values=getattr(args, "opsd_alpha_values", None),
-            opd_divergence=getattr(args, "opsd_cyclic_opd_divergence", "forward"),
-        )
-
     wandb.init(**init_kwargs)
 
     _init_wandb_common()
 
     # Set wandb_run_id in args for easy access throughout the training process
     args.wandb_run_id = wandb.run.id
-    if getattr(args, "wandb_opsd_profile", False):
-        if args.save is not None:
-            opsd_wandb.save_run_link(Path(args.save).parent, wandb.run)
-        elif args.save_hf is not None:
-            opsd_wandb.save_run_link(Path(args.save_hf).parent.parent, wandb.run)
+    if SNAPSHOT_TESTING_ENABLED:
+        ConfigSnapshotDumper.dump(stage="tracking_config", config={"args": args})
 
 
 def _compute_config_for_logging(args):
-    if getattr(args, "wandb_opsd_profile", False):
-        return opsd_wandb.config(args)
-    output = deepcopy(args.__dict__)
+    output = deepcopy(config_values(args))
 
     whitelist_env_vars = [
         "SLURM_JOB_ID",
@@ -137,7 +108,7 @@ def _compute_config_for_logging(args):
 
 # https://docs.wandb.ai/guides/track/log/distributed-training/#track-all-processes-to-a-single-run
 def init_wandb_secondary(args, router_addr=None):
-    wandb_run_id = getattr(args, "wandb_run_id", None)
+    wandb_run_id = args.wandb_run_id
     if wandb_run_id is None:
         return
 
@@ -160,7 +131,7 @@ def init_wandb_secondary(args, router_addr=None):
             x_update_finish_state=False,
         )
 
-    if args.sglang_enable_metrics and router_addr is not None:
+    if args.sglang.common_value("enable_metrics") and router_addr is not None:
         logger.info(f"Forward SGLang metrics at {router_addr} to WandB.")
         settings_kwargs |= dict(
             x_stats_open_metrics_endpoints={
@@ -175,8 +146,7 @@ def init_wandb_secondary(args, router_addr=None):
         "id": wandb_run_id,
         "entity": args.wandb_team,
         "project": args.wandb_project,
-        "config": _compute_config_for_logging(args) if getattr(args, "wandb_opsd_profile", False) else args.__dict__,
-        "resume": "allow",
+        "config": config_values(args),
         "reinit": True,
         "settings": _wandb_settings(**settings_kwargs),
     }
@@ -185,12 +155,6 @@ def init_wandb_secondary(args, router_addr=None):
     if args.wandb_dir:
         os.makedirs(args.wandb_dir, exist_ok=True)
         init_kwargs["dir"] = args.wandb_dir
-
-    if getattr(args, "wandb_opsd_profile", False):
-        init_kwargs["settings"] = opsd_wandb.settings(primary=False, mode="offline" if offline else "shared")
-        # Ray forwards the primary process's environment. Shared-mode writers
-        # need separate SDK services even though they join the same hosted run.
-        os.environ.pop("WANDB_SERVICE", None)
 
     wandb.init(**init_kwargs)
 
@@ -206,6 +170,4 @@ def _init_wandb_common():
     wandb.define_metric("passrate/*", step_metric="rollout/step")
     wandb.define_metric("eval/step")
     wandb.define_metric("eval/*", step_metric="eval/step")
-    wandb.define_metric("validation/step")
-    wandb.define_metric("validation/*", step_metric="validation/step")
     wandb.define_metric("perf/*", step_metric="rollout/step")

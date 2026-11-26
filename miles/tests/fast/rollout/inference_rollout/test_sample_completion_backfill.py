@@ -1,12 +1,13 @@
 from tests.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=60, suite="stage-a-cpu", labels=[])
+register_cpu_ci(est_time=10, suite="stage-b-cpu", labels=["rollout"])
 
 import asyncio
 from argparse import Namespace
 
 import pytest
 import torch
+from tests.fast.fixtures.args_fixtures import parser_defaults, resolve_parse_boundary_configs
 from tests.fast.ray.rollout.conftest import make_args as make_rollout_args
 
 import miles.rollout.inference_rollout.inference_rollout_train as train
@@ -24,6 +25,9 @@ GROUP_SIZE = 4
 
 def make_args(**overrides) -> Namespace:
     defaults = dict(
+        **parser_defaults(),
+    )
+    defaults.update(
         rollout_global_dataset=True,
         rollout_batch_size=2,
         n_samples_per_prompt=GROUP_SIZE,
@@ -38,7 +42,7 @@ def make_args(**overrides) -> Namespace:
         sglang_router_port=30000,
     )
     defaults.update(overrides)
-    return Namespace(**defaults)
+    return resolve_parse_boundary_configs(Namespace(**defaults))
 
 
 def make_group(group_index: int) -> list[Sample]:
@@ -81,7 +85,7 @@ class Harness:
         self._next_group_index = 0
         self._blockers: list[asyncio.Event] = []
 
-        def fake_submit_generate_tasks(_state, samples, sample_done_callback=None, rollout_id=None):
+        def fake_submit_generate_tasks(_state, samples, sample_done_callback=None):
             tasks = []
             for group in samples:
                 self.submitted_group_indices.append(group[0].group_index)
@@ -255,7 +259,7 @@ async def test_failed_sample_cancels_siblings_and_conserves_credits(monkeypatch)
     """One sample raising must not leave siblings running or credits unreturned."""
     from miles.rollout.inference_rollout import inference_rollout_common as common
 
-    async def fake_generate_and_rm(state, sample, sampling_params, evaluation=False, rollout_id=None):
+    async def fake_generate_and_rm(state, sample, sampling_params, evaluation=False):
         if sample.index == 10:  # first sample of make_group(1)
             raise RuntimeError("sample failed")
         await asyncio.Event().wait()  # runs until cancelled
@@ -353,3 +357,26 @@ class TestSubmissionSchedulers:
         assert pending == {never}
 
         never.cancel()
+
+
+async def test_a_filtered_group_hands_its_output_store_refs_over(monkeypatch):
+    from tests.fast.utils.output_store.test_plan import ref
+
+    from miles.utils.output_store import dropped
+    from miles.utils.output_store.dropped import take_dropped_refs
+    from miles.utils.output_store.plan import StorePlan
+
+    monkeypatch.setattr(dropped, "_dropped", {})
+    harness = Harness(monkeypatch, make_args(rollout_batch_size=1))
+    task = harness.run()
+    await asyncio.sleep(0)
+
+    for sample in harness.submitted_groups[0]:
+        sample.status = Sample.Status.ABORTED
+        sample.rollout_store_plan = StorePlan(fields={}, owned_refs=(ref(f"key-{sample.index}"),))
+    harness.finish_group(0)
+    await asyncio.sleep(0.01)
+    harness.finish_group(1)
+    await task
+
+    assert sorted(take_dropped_refs()) == [f"key-{10 + i}" for i in range(GROUP_SIZE)]
