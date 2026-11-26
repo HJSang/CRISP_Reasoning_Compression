@@ -18,6 +18,8 @@ from miles.backends.training_utils.parallel import get_parallel_state
 
 # Floors both rest-of-vocabulary masses: a float32 teacher top-k can sum to one or slightly above.
 _REST_FLOOR = 1e-8
+# Response positions scored at a time: a 32K-token episode times the vocabulary does not fit in one piece.
+_ROW_CHUNK = 4096
 
 
 def _group_size(group: dist.ProcessGroup | None) -> int:
@@ -63,6 +65,31 @@ class _SumVocab(torch.autograd.Function):
         return grad_output, None
 
 
+class _MassOutside(torch.autograd.Function):
+    """Per row, the probability mass outside the given columns (an index equal to the width names no column).
+
+    Summed directly, so nothing cancels when that mass is tiny. Only ``log_p`` is kept for the backward pass; the
+    [rows, vocabulary] probabilities are rebuilt there instead of being stored a second time.
+    """
+
+    @staticmethod
+    def _outside(log_p, columns):
+        probs = log_p.new_empty(log_p.size(0), log_p.size(1) + 1)
+        torch.exp(log_p, out=probs[:, :-1])
+        probs[:, -1] = 0.0
+        return probs.scatter_(-1, columns, 0.0)
+
+    @staticmethod
+    def forward(ctx, log_p, columns):
+        ctx.save_for_backward(log_p, columns)
+        return _MassOutside._outside(log_p, columns).sum(-1)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        log_p, columns = ctx.saved_tensors
+        return _MassOutside._outside(log_p, columns)[:, :-1] * grad_output.unsqueeze(-1), None
+
+
 def vocab_log_softmax(logits: torch.Tensor, *, vocab_size: int, group: dist.ProcessGroup | None = None) -> torch.Tensor:
     """Normalize [positions, local padded vocabulary] over the real IDs; the local padding columns are dropped.
 
@@ -91,8 +118,7 @@ def topk_reverse_kl(student_logits, teacher_ids, teacher_log_probs, *, vocab_siz
     picked = log_p.gather(-1, local_ids.clamp(0, width - 1))
     head = (picked.exp() * local * (picked - log_q)).sum(-1)
     # Student mass outside the teacher's top-k, summed directly: 1 - (top-k mass) cancels when that mass is near one.
-    rest = torch.cat((log_p.exp(), log_p.new_zeros(log_p.size(0), 1)), dim=-1)
-    rest = rest.scatter(-1, torch.where(local, local_ids, width), 0.0).sum(-1)
+    rest = _MassOutside.apply(log_p, torch.where(local, local_ids, width))
     if _group_size(group) > 1:
         head, rest = _SumVocab.apply(head, group), _SumVocab.apply(rest, group)
     teacher_rest = -torch.expm1(torch.logsumexp(log_q.double(), dim=-1)).to(log_p.dtype)
@@ -112,13 +138,16 @@ def crisp_topk_loss_function(args, batch, logits, sum_of_sample_mean):
         log_probs = torch.as_tensor(teacher_log_probs[sample_index]).to(dtype=torch.float64, device="cpu")
         return torch.stack((ids, log_probs), dim=-1)[positions]
 
-    def reverse_kl_rows(chunk_logits, targets, teacher):
-        return {
-            "reverse_kl": topk_reverse_kl(
-                chunk_logits, teacher[..., 0], teacher[..., 1], vocab_size=args.vocab_size,
+    def reverse_kl_rows(response_logits, targets, teacher):
+        pieces = [
+            topk_reverse_kl(
+                response_logits[start : start + _ROW_CHUNK], teacher[start : start + _ROW_CHUNK, :, 0],
+                teacher[start : start + _ROW_CHUNK, :, 1], vocab_size=args.vocab_size,
                 vocab_start=vocab_start, group=group,
             )
-        }
+            for start in range(0, response_logits.size(0), _ROW_CHUNK)
+        ]
+        return {"reverse_kl": torch.cat(pieces) if pieces else response_logits.new_zeros(0)}
 
     layout = response_layout(args, batch, logits, sum_of_sample_mean)
     reverse_kl = layout.map_logit_rows(logits, reverse_kl_rows, side=teacher_rows)["reverse_kl"]
