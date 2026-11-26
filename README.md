@@ -34,6 +34,28 @@ implementation and paper results below describe the original CRISP pipeline.
 The new experiment protocol is pending review; no training is launched by this
 source import.
 
+### CRISP recipe on Miles (SGLang teacher)
+
+`miles/scripts/run_crisp.py` runs the CRISP loop on Miles with an SGLang teacher. The student
+samples from the unchanged question on the rollout engines; a second SGLang server holding the same
+model scores those tokens after the question with the conciseness instruction and returns its top
+`--teacher-top-k` (default 128) log-probabilities per position; training minimizes
+KL(student || teacher) over those tokens plus one bucket for the rest of the vocabulary. Every
+`--teacher-update-interval` updates the student is exported and loaded into the teacher server.
+`--teacher-top-k 0` switches to the sampled-token signal of Miles OPD.
+
+```bash
+cd miles
+# Paired prompts from the released training set (v1 uniform or v2 difficulty-aware).
+python tools/opsd/prepare_crisp.py --input dapo_math_17k_crisp_train_full_vocab_v2.parquet \
+    --output /root/datasets/crisp-concise.jsonl --tokenizer /root/models/Qwen3-8B
+python scripts/run_crisp.py --model-dir /root/models --data-dir /root/datasets --num-rollout 2
+```
+
+This differs from the paper pipeline below, which sums the KL over the full vocabulary; the top-k
+form is a lower bound that becomes exact as k reaches the vocabulary. It has passed short smoke
+tests only and is not a validated reproduction.
+
 ## Key Idea
 
 Reasoning models think out loud, but much of what they say is noise. CRISP uses a single, almost trivial idea: *ask the model to be concise, then teach it to do so without being asked*.
