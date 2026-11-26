@@ -366,3 +366,54 @@ def test_generate_samples_from_the_plain_prompt_and_carries_the_teacher_prefix_t
             args=args, state=SimpleNamespace(tokenizer=tokenizer), sample=Sample(prompt="Q", metadata={"teacher_prompt": ""}),
             sampling_params={}, evaluation=False,
         )))
+
+
+def _episode_tokenizer():
+    def template(messages, *, tokenize, add_generation_prompt, enable_thinking):
+        return "".join(f"<{message['role']}>{message['content']}" for message in messages) + "<assistant>"
+
+    return SimpleNamespace(
+        apply_chat_template=template,
+        encode=lambda text, *, add_special_tokens: list(text.encode()),
+        convert_tokens_to_ids=lambda token: 9,
+    )
+
+
+def test_episode_teacher_prefix_is_the_first_prompt_with_the_instruction_and_masks_each_turn_to_its_reasoning():
+    tokenizer = _episode_tokenizer()
+    first = [{"role": "user", "content": "task"}]
+    prompt = list(b"<user>task<assistant>")
+    # Two assistant turns (think, close token 9, action) around one environment turn that is not trained.
+    response, loss_mask = [5, 9, 7, 70, 71, 6, 6, 9, 8], [1, 1, 1, 0, 0, 1, 1, 1, 1]
+    sample = Sample(tokens=[*prompt, *response], response_length=len(response), loss_mask=list(loss_mask),
+                    metadata={"teacher_instruction": "Be brief.", "reasoning_only": True})
+    crisp._attach_episode_teacher_prefix(sample, tokenizer)
+    assert bytes(sample.metadata[crisp._TEACHER_PROMPT_IDS]).decode() == "<system>Be brief.<user>task<assistant>"
+    assert sample.loss_mask == [1, 1, 0, 0, 0, 1, 1, 1, 0]
+    assert reasoning_mask(response, close_id=9, loss_mask=[1] * 9) == [1, 1, 0, 0, 0, 0, 0, 0, 0]  # One span.
+    # A system message is extended, not duplicated.
+    assert crisp.with_instruction([{"role": "system", "content": "S"}, *first], "Be brief.")[0]["content"] == "S\n\nBe brief."
+    # Prompts the insertion cannot be trusted on are refused, not scored against a guessed teacher prefix.
+    with pytest.raises(ValueError, match="cannot place"):
+        crisp.insert_system_instruction(tokenizer, [1, 2, 3], "Be brief.")
+    with pytest.raises(ValueError, match="already has a system message"):
+        crisp.insert_system_instruction(tokenizer, list(b"<system>S<user>task<assistant>"), "Be brief.")
+
+
+def test_an_episode_keeps_its_own_verdict_as_the_task_reward(teacher_requests):
+    sample = Sample(group_index=0, index=0, tokens=[1, 2, 7, 8], response_length=2,
+                    metadata={crisp._TEACHER_PROMPT_IDS: [1, 5], "reward": 1.0})
+    sample.reward = asyncio.run(crisp.reward_func(_args(rewards_normalization=False), sample))
+    assert crisp.post_process_rewards(_args(rewards_normalization=False), [sample])[0] == [1.0]
+
+
+def test_rest_mass_gradient_matches_autograd_through_the_explicit_sum():
+    from miles.backends.training_utils.loss.hub.crisp_topk import _MassOutside
+
+    torch.manual_seed(2)
+    log_p = torch.randn(4, 9, dtype=torch.float64).log_softmax(-1).requires_grad_()
+    # Row 0 names no column at all (index 9 is the width), as a rank holding none of the teacher's tokens does.
+    columns = torch.tensor([[9, 9], [0, 3], [8, 9], [2, 2]])
+    kept = torch.ones(4, 10, dtype=torch.bool).scatter(-1, columns, False)[:, :9]
+    torch.testing.assert_close(_MassOutside.apply(log_p, columns), (log_p.exp() * kept).sum(-1))
+    assert torch.autograd.gradcheck(lambda x: _MassOutside.apply(x, columns), (log_p,))

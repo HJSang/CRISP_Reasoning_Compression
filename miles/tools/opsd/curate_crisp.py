@@ -5,9 +5,9 @@ A run reads ``batch size x updates`` prompts (32 x 100 = 3,200 by default):
   math   that many problems sampled from a prepared DAPO-Math-17k file (tools/opsd/prepare_crisp.py);
   mixed  the first part of the same math sample plus TMax terminal tasks, shuffled together.
 
-A TMax row holds only the task. The student works on it live in a sandbox over several turns; the teacher
-scores the same conversation with ``metadata.teacher_instruction`` added to the system message, and the loss
-covers the reasoning spans only. Problems are sampled by text, so the v1 and v2 math files give the same
+A TMax row holds only the task (``metadata.instance_id`` names its Harbor task directory). The student works on it
+live in a sandbox over several turns; the teacher scores the same conversation with
+``metadata.teacher_instruction`` added to the system message, and the loss covers the reasoning spans only. Problems are sampled by text, so the v1 and v2 math files give the same
 problems for the same seed. Keep evaluation benchmarks out of the task table.
 
 Example:
@@ -33,10 +33,11 @@ def sample_math(rows: list[dict], *, count: int, max_problem_chars: int, rng: ra
             for problem in rng.sample(sorted(by_problem), count)]
 
 
-def sample_tmax(frame: pd.DataFrame, *, count: int, rng: random.Random) -> list[dict]:
+def sample_tmax(frame: pd.DataFrame, *, count: int, rng: random.Random, agent_name: str = "terminus-2") -> list[dict]:
     tasks = frame.drop_duplicates("instruction").sort_values("task_id").to_dict("records")
     return [{"problem": task["instruction"], "label": "", "metadata": {
         "domain": "terminal", "task_id": task["task_id"], "task_domain": task["domain"],
+        "instance_id": task["task_id"].rsplit("/", 1)[-1], "agent_name": agent_name,
         "teacher_instruction": AGENT_INSTRUCTION, "reasoning_only": True,
     }} for task in rng.sample(tasks, count)]
 

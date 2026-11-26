@@ -18,6 +18,10 @@ The teacher becomes progressive by loading each exported student checkpoint into
 Data rows: ``prompt`` is a question string or the messages of a logged conversation whose next turn is generated,
 and ``metadata.teacher_prompt`` is the same thing with the conciseness instruction. ``metadata.tools`` holds tool
 definitions, and ``metadata.reasoning_only`` restricts the loss to the reasoning span of the response.
+
+A row with ``metadata.domain == "terminal"`` is a task for a live multi-turn episode instead: the agent of
+``--custom-agent-function-path`` works on it through the session server, and the teacher scores the whole
+episode after the same first prompt with ``metadata.teacher_instruction`` inserted as a system message.
 """
 
 import argparse
@@ -33,6 +37,7 @@ import numpy as np
 from miles.ray.rollout.train_data_conversion import _post_process_rewards
 from miles.rollout import on_policy_distillation as opd
 from miles.rollout.base_types import GenerateFnInput, GenerateFnOutput
+from miles.rollout.generate_hub import agentic_tool_call
 from miles.rollout.generate_utils.generate_endpoint_utils import (
     compute_request_payload,
     compute_routing_headers,
@@ -67,13 +72,33 @@ def encode_conversation(tokenizer, prompt: str | list[dict], tools: list[dict] |
     return tokenizer.encode(text, add_special_tokens=False)
 
 
-def reasoning_mask(response_ids: list[int], *, close_id: int) -> list[int]:
-    """1 through the end-of-thinking token, 0 after it; an unclosed response is all reasoning."""
-    end = response_ids.index(close_id) + 1 if close_id in response_ids else len(response_ids)
-    return [1] * end + [0] * (len(response_ids) - end)
+def with_instruction(messages: list[dict], instruction: str) -> list[dict]:
+    """The conversation with the instruction appended to its system message, or as one when it has none."""
+    if messages and messages[0]["role"] == "system":
+        head = messages[0] | {"content": f"{messages[0]['content']}\n\n{instruction}"}
+        return [head, *messages[1:]]
+    return [{"role": "system", "content": instruction}, *messages]
+
+
+def reasoning_mask(response_ids: list[int], *, close_id: int, loss_mask: list[int] | None = None) -> list[int]:
+    """1 through the end-of-thinking token of each trained span, 0 after it; an unclosed span is all reasoning.
+
+    ``loss_mask`` marks the trained (assistant) tokens of a multi-turn response; every such span starts in
+    reasoning. Without it the whole response is one span.
+    """
+    mask, reasoning = [], True
+    for token, trained in zip(response_ids, loss_mask or [1] * len(response_ids), strict=True):
+        if not trained:
+            reasoning = True  # The next assistant span starts in reasoning again.
+        mask.append(int(bool(trained) and reasoning))
+        if trained and token == close_id:
+            reasoning = False
+    return mask
 
 
 async def generate(input: GenerateFnInput) -> GenerateFnOutput:
+    if input.sample.metadata.get("domain") == "terminal":
+        return await _generate_episode(input)
     args, sample, tokenizer = input.args, input.sample, input.state.tokenizer
     if not isinstance(sample.prompt, (str, list)) or sample.multimodal_inputs or sample.response_length:
         raise ValueError("CRISP requires a text prompt or a message list, and a fresh single-turn sample")
@@ -101,6 +126,54 @@ async def generate(input: GenerateFnInput) -> GenerateFnOutput:
         sample.loss_mask = reasoning_mask(response, close_id=tokenizer.convert_tokens_to_ids("</think>"))
     # The reward stays unset: Miles scores exactly the samples without one, and the teacher is the reward function.
     return GenerateFnOutput(samples=sample)
+
+
+async def _generate_episode(input: GenerateFnInput) -> GenerateFnOutput:
+    """A live multi-turn episode; its samples get the teacher prefix of their own first prompt."""
+    output = await agentic_tool_call.generate(input)
+    if not input.evaluation:
+        for sample in output.samples if isinstance(output.samples, list) else [output.samples]:
+            if sample.status != Sample.Status.ABORTED:
+                _attach_episode_teacher_prefix(sample, input.state.tokenizer)
+    return output
+
+
+def insert_system_instruction(tokenizer, prompt_ids: list[int], instruction: str) -> list[int]:
+    """The prompt tokens with the instruction inserted as a leading system message.
+
+    Works on tokens because an episode's messages are not kept with its sample: the chat template tells where a
+    system message goes, from one probe conversation rendered with and without it.
+    """
+    probe = [{"role": "user", "content": "x"}]
+    plain = encode_conversation(tokenizer, probe)
+    instructed = encode_conversation(tokenizer, with_instruction(probe, instruction))
+    lead = next((i for i, (a, b) in enumerate(zip(instructed, plain, strict=False)) if a != b), len(plain))
+    system_ids = instructed[lead : len(instructed) - (len(plain) - lead)]
+    if instructed != plain[:lead] + system_ids + plain[lead:] or prompt_ids[:lead] != plain[:lead]:
+        raise ValueError("CRISP cannot place a system message in this chat template's prompt tokens")
+    # shortcut: an agent that sends its own system message is refused, not merged with; extend when one is used.
+    first, second = (encode_conversation(tokenizer, with_instruction(probe, text)) for text in ("a", "b"))
+    header = next((i for i, (a, b) in enumerate(zip(first, second, strict=False)) if a != b), 0)
+    if header > lead and prompt_ids[:header] == first[:header]:
+        raise ValueError("CRISP episodes do not support an agent prompt that already has a system message")
+    return prompt_ids[:lead] + system_ids + prompt_ids[lead:]
+
+
+def _attach_episode_teacher_prefix(sample: Sample, tokenizer) -> None:
+    prompt_length = len(sample.tokens) - sample.response_length
+    teacher_ids = insert_system_instruction(
+        tokenizer, list(sample.tokens[:prompt_length]), sample.metadata["teacher_instruction"]
+    )
+    sample.metadata = sample.metadata | {_TEACHER_PROMPT_IDS: teacher_ids}
+    if sample.metadata.get("reasoning_only"):
+        sample.loss_mask = reasoning_mask(
+            sample.tokens[prompt_length:], close_id=tokenizer.convert_tokens_to_ids("</think>"), loss_mask=sample.loss_mask
+        )
+
+
+# Episodes run through the agentic generate function, so its flags (--custom-agent-function-path, --max-seq-len)
+# belong to this one too.
+generate.add_arguments = agentic_tool_call.generate.add_arguments
 
 
 async def reward_func(args: Namespace, sample: Sample, **kwargs: Any) -> dict[str, Any]:
@@ -150,8 +223,9 @@ def post_process_rewards(args: Namespace, samples: list[Sample], **kwargs: Any) 
         sample.teacher_topk_token_ids = np.array(
             [[entry[1] for entry in position] for position in entries], dtype=np.int32
         ).reshape(shape)
-        # The teacher response is megabytes per sample at top-k; only the task reward (zero without a grader) stays.
-        sample.reward = sample.reward.get(_TASK_REWARD, 0.0)
+        # The teacher response is megabytes per sample at top-k; only the task reward stays: the grader's, else an
+        # episode's own verdict (metadata.reward), else zero.
+        sample.reward = sample.reward.get(_TASK_REWARD, float(sample.metadata.get("reward") or 0.0))
     # Group normalization of the task reward is the default path's.
     return _post_process_rewards(args, samples, custom_reward_post_process_func=None)
 

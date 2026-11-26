@@ -22,6 +22,8 @@ import random
 from datasets import load_dataset
 from transformers import AutoTokenizer
 
+from miles.rollout.crisp import with_instruction
+
 AGENT_INSTRUCTION = (
     "Keep your reasoning brief and direct: do not restate the task, narrate obvious steps, or re-derive what "
     "the tool output already shows. Do not change which actions you take, and never skip a check the task depends on."
@@ -38,13 +40,6 @@ def clean_message(message: dict) -> dict:
         if isinstance(arguments, str):
             call["function"]["arguments"] = json.loads(arguments)
     return cleaned
-
-
-def with_instruction(messages: list[dict], instruction: str) -> list[dict]:
-    if messages and messages[0]["role"] == "system":
-        head = messages[0] | {"content": f"{messages[0]['content']}\n\n{instruction}"}
-        return [head, *messages[1:]]
-    return [{"role": "system", "content": instruction}, *messages]
 
 
 def next_turn_sample(messages, tools, *, domain, rng, tokenizer, max_prompt_tokens) -> dict | None:

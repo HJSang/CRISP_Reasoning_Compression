@@ -21,6 +21,12 @@ Defaults follow workspace/execution-configs/qwen3-8b-opsd-length-prune.json wher
 they carry over. This is a new Miles implementation, not a validated paper
 reproduction: the paper sums the KL over the full vocabulary.
 
+Mixed data (--harbor-tasks-dir): rows with metadata.domain == "terminal" are worked
+live, as multi-turn agent episodes in a sandbox, by Harbor running inside the
+rollout workers (examples/experimental/harbor). The teacher scores the whole
+episode. This needs Harbor and the sandbox credentials of that example, and
+--sequence-length / --max-tokens-per-gpu of at least --max-seq-len.
+
 Requires local HF checkpoints and JSONL rows from tools/opsd/prepare_crisp.py.
 No downloads are started by this recipe. Ray takes GPUs 0..--num-gpus-per-node-1;
 the teacher server needs a GPU beyond them.
@@ -37,6 +43,8 @@ Args:
   --teacher-gpu / --teacher-port / --teacher-mem-fraction: Where the teacher server runs.
   --tensor-parallel-size / --num-gpus-per-node: Training and rollout layout.
   --recompute / --no-recompute: Recompute activations in the backward pass (long sequences).
+  --harbor-tasks-dir: One Harbor task directory per metadata.instance_id; enables live episodes.
+  --harbor-env-type / --tito-model / --max-seq-len / --session-server-workers / --agent-timeout: Episode settings.
   --extra-args: Further train.py flags, for example the CPU-offloaded optimizer a 27B student needs.
   --teacher-extra-args: Further sglang.launch_server flags for the teacher server.
 
@@ -46,8 +54,11 @@ Example:
   python scripts/run_crisp.py --model-dir /root/models --data-dir /root/datasets --num-rollout 2
 """
 
+import json
 import shlex
+import sys
 from dataclasses import dataclass, field
+from pathlib import Path
 
 import typer
 
@@ -83,6 +94,14 @@ class ScriptArgs(U.ExecuteTrainConfig):
     recompute: bool = False
     extra_args: str = ""
     teacher_extra_args: str = ""
+    harbor_tasks_dir: str = ""
+    harbor_env_type: str = "agentenv"
+    harbor_env_kwargs: str = ""
+    agent_model_name: str = "model"
+    agent_timeout: int = 900
+    tito_model: str = "qwen3"
+    max_seq_len: int = 32768
+    session_server_workers: int = 8
     lr: float = 1e-6
     sglang_mem_fraction: float = 0.4
     seed: int = 1234
@@ -117,6 +136,10 @@ class ScriptArgs(U.ExecuteTrainConfig):
     def teacher_url(self) -> str:
         return f"http://127.0.0.1:{self.teacher_port}"
 
+    @property
+    def harbor_trials_dir(self) -> str:
+        return f"{self.run_dir}/harbor_trials"
+
 
 def _start_teacher(args: ScriptArgs, backend) -> None:
     """Runs after the launcher preamble, which kills every SGLang process on the node."""
@@ -148,6 +171,31 @@ def _algorithm_args(args: ScriptArgs) -> str:
         "--loss-type policy_loss --advantage-estimator grpo --entropy-coef 0.0 "
         "--use-opd --opd-type sglang --opd-kl-coef 1.0 --opd-log-prob-top-k 0 "
     )
+
+
+def _episode_args(args: ScriptArgs) -> tuple[str, dict[str, str]]:
+    """Flags and worker environment for live episodes: the wiring of the in-process Harbor example."""
+    # The example is not a package; it is imported only when episodes are requested, and its preflight then
+    # checks Harbor, the sandbox CLI and credentials on this host.
+    example_dir = U.repo_base_dir / "examples/experimental/harbor"
+    sys.path.insert(0, str(example_dir))
+    from harbor_agent_function import task_dir_errors
+    from launch_common import agentic_pythonpath_dirs, harbor_env_vars
+
+    # Only the terminal rows of a mixed file name a task directory.
+    with open(f"{args.data_dir}/{args.dataset_name}") as rows:
+        metadata = [json.loads(row)["metadata"] for row in rows if row.strip()]
+    instance_ids = dict.fromkeys(row["instance_id"] for row in metadata if row.get("domain") == "terminal")
+    if errors := task_dir_errors(Path(args.harbor_tasks_dir), instance_ids):
+        raise ValueError(f"{len(errors)} terminal row(s) have no usable Harbor task directory:\n  " + "\n  ".join(errors))
+    flags = (
+        "--custom-agent-function-path harbor_agent_function.run "
+        f"--tito-model {args.tito_model} --use-session-server --session-server-workers {args.session_server_workers} "
+        f"--max-seq-len {args.max_seq_len} "
+        "--dynamic-sampling-filter-path miles.rollout.filter_hub.dynamic_sampling_filters.check_no_aborted "
+    )
+    pythonpath = ":".join([args.megatron_path, *agentic_pythonpath_dirs(), str(U.repo_base_dir)])
+    return flags, {"PYTHONPATH": pythonpath, **harbor_env_vars(args)}
 
 
 def execute(args: ScriptArgs):
@@ -201,11 +249,13 @@ def execute(args: ScriptArgs):
         f"--seed {args.seed} --attention-dropout 0 --hidden-dropout 0 "
         "--accumulate-allreduce-grads-in-fp32 --attention-softmax-in-fp32 "
     )
+    episodes, episode_env = _episode_args(args) if args.harbor_tasks_dir else ("", None)
     backend = args.create_backend()
     backend.execute_train(
         train_args=(
             checkpoint
             + rollout
+            + episodes
             + teacher
             + _algorithm_args(args)
             + optimizer
@@ -220,6 +270,7 @@ def execute(args: ScriptArgs):
         num_gpus_per_node=args.num_gpus_per_node,
         job_lifetime="launcher",
         before_ray_job_submit=lambda: _start_teacher(args, backend),
+        extra_env_vars=episode_env,
     )
 
 
