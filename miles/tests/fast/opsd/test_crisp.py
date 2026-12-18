@@ -664,3 +664,33 @@ def test_per_token_loss_gives_equal_token_weight_across_short_and_long_responses
     (g_token,) = torch.autograd.grad(per_token(short_and_long), short_and_long)
     assert g_sample.tolist() == pytest.approx([1.0, 0.25, 0.25, 0.25, 0.25])  # 4x short-trace bias
     assert g_token.tolist() == pytest.approx([1.0, 1.0, 1.0, 1.0, 1.0])  # unbiased per-token weight
+
+
+def test_late_anchor_ramps_down_compression_on_long_positions(monkeypatch):
+    from miles.backends.training_utils.loss.hub import crisp_topk
+
+    kl = [torch.tensor([1.0, 1.0, 1.0, 1.0, 1.0])]
+
+    class Layout:
+        def map_logit_rows(self, logits, fn, side=None):
+            return {"reverse_kl": torch.cat(kl)}
+
+        def rows_at_positions(self, side):
+            return torch.cat([side(i, torch.arange(len(k))) for i, k in enumerate(kl)])
+
+        def sum_of_sample_mean(self, rows):
+            return rows.sum()
+
+    monkeypatch.setattr(crisp_topk, "response_layout", lambda *_: Layout())
+    monkeypatch.setattr(crisp_topk, "get_parallel_state", lambda: SimpleNamespace(tp=SimpleNamespace(rank=0, size=1)))
+    batch = {"teacher_topk_token_ids": None, "teacher_topk_log_probs": None}
+    # pos 0,1 -> 1.0; pos 2 -> 0.5; pos 3,4 -> 0.0  => sum = 2.5
+    args = Namespace(crisp_late_anchor_start=1, crisp_late_anchor_end=3)
+    loss, log = crisp_topk.crisp_topk_loss_function(args, batch, torch.zeros(5, 4), None)
+    assert loss.item() == pytest.approx(2.5) and log["opsd_reverse_kl"].item() == pytest.approx(5.0)
+    # Hook config exposes both late-anchor flags.
+    cfg = _compute_config_class(
+        crisp_topk.crisp_topk_loss_function,
+        path="miles.backends.training_utils.loss.hub.crisp_topk.crisp_topk_loss_function",
+    )
+    assert {"crisp_late_anchor_start", "crisp_late_anchor_end"} <= set(cfg.model_fields)

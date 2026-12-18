@@ -103,6 +103,8 @@ class ScriptArgs(U.ExecuteTrainConfig):
     kl_coef: float = 1.0
     kl_pass_rate_weight: bool = False
     calculate_per_token_loss: bool = True
+    late_anchor_start: int = 0
+    late_anchor_end: int = 0
     global_batch_size: int = 32
     # One full-length sequence per microbatch: two (20480 tokens) ran an 8B TP2 rank out of a 178 GiB GPU.
     max_tokens_per_gpu: int = 10240
@@ -196,15 +198,23 @@ def _start_teacher(args: ScriptArgs, backend) -> None:
 def _algorithm_args(args: ScriptArgs) -> str:
     topk_loss = "miles.backends.training_utils.loss.hub.crisp_topk"
     per_token = "--calculate-per-token-loss " if args.calculate_per_token_loss else ""
+    late_anchor = (
+        f"--crisp-late-anchor-start {args.late_anchor_start} --crisp-late-anchor-end {args.late_anchor_end} "
+        if args.late_anchor_start > 0
+        else ""
+    )
     if args.grpo_group_size:
         return (
             f"--loss-type custom_loss --custom-loss-function-path {topk_loss}.crisp_grpo_loss_function "
             f"--advantage-estimator grpo --entropy-coef 0.0 --rm-type dual_path_math --label-key label "
-            f"{per_token}--opd-log-prob-top-k {args.teacher_top_k} --opd-kl-coef {args.kl_coef!r} "
+            f"{per_token}{late_anchor}--opd-log-prob-top-k {args.teacher_top_k} --opd-kl-coef {args.kl_coef!r} "
             + ("--crisp-kl-pass-rate-weight " if args.kl_pass_rate_weight else "")
         )
     if args.teacher_top_k:
-        return _topk_loss_args(top_k=args.teacher_top_k, calculate_per_token_loss=args.calculate_per_token_loss)
+        return (
+            _topk_loss_args(top_k=args.teacher_top_k, calculate_per_token_loss=args.calculate_per_token_loss)
+            + late_anchor
+        )
     return (
         # Zero task reward: the only signal is the sampled-token reverse KL to the teacher.
         "--loss-type policy_loss --advantage-estimator grpo --entropy-coef 0.0 "

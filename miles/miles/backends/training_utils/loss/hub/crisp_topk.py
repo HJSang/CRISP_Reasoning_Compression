@@ -6,6 +6,7 @@ differentiable (its own logits); only the teacher is truncated, to what an SGLan
 (``miles.rollout.crisp``).
 """
 
+import argparse
 import math
 
 import torch
@@ -126,6 +127,28 @@ def topk_reverse_kl(student_logits, teacher_ids, teacher_log_probs, *, vocab_siz
     return head + rest * (rest.log() - teacher_rest.log())
 
 
+def _position_weights(positions: torch.Tensor, *, start: int, end: int) -> torch.Tensor:
+    """1.0 for response positions <= start, linearly ramping to 0.0 at >= end (hard cutoff when end <= start)."""
+    if end <= start:
+        return (positions < start).to(torch.float32)
+    return ((float(end) - positions.to(torch.float32)) / float(end - start)).clamp(0.0, 1.0)
+
+
+def _add_loss_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--crisp-late-anchor-start",
+        type=int,
+        default=0,
+        help="Response token position where CRISP compression weight begins ramping down (0 disables).",
+    )
+    parser.add_argument(
+        "--crisp-late-anchor-end",
+        type=int,
+        default=0,
+        help="Response token position where CRISP compression weight reaches 0 (<= start gives a hard cutoff).",
+    )
+
+
 def crisp_topk_loss_function(args, batch, logits, sum_of_sample_mean):
     """Custom loss (--loss-type custom_loss): reduced per-token with --calculate-per-token-loss, else per-response mean."""
     tp = get_parallel_state().tp
@@ -153,14 +176,25 @@ def crisp_topk_loss_function(args, batch, logits, sum_of_sample_mean):
     reverse_kl = layout.map_logit_rows(logits, reverse_kl_rows, side=teacher_rows)["reverse_kl"]
     loss = layout.sum_of_sample_mean(reverse_kl)
     log = {"opsd_reverse_kl": loss.detach()}
+    weight_rows = None
+    if (late_start := getattr(args, "crisp_late_anchor_start", 0)) > 0:
+        late_end = getattr(args, "crisp_late_anchor_end", 0)
+        weight_rows = layout.rows_at_positions(
+            lambda _i, positions: _position_weights(positions, start=late_start, end=late_end)
+        ).to(reverse_kl.dtype)
     if (weights := batch.get("crisp_kl_weights")) is not None:
         # --crisp-kl-pass-rate-weight: one weight per response, its prompt group's pass rate
-        weight_rows = layout.rows_at_positions(
+        sample_weights = layout.rows_at_positions(
             lambda i, positions: torch.full((len(positions),), float(torch.as_tensor(weights[i]).reshape(-1)[0]))
         ).to(reverse_kl.dtype)
+        weight_rows = sample_weights if weight_rows is None else weight_rows * sample_weights
+    if weight_rows is not None:
         loss = layout.sum_of_sample_mean(reverse_kl * weight_rows)
         log["opsd_weighted_reverse_kl"] = loss.detach()
     return loss, log
+
+
+crisp_topk_loss_function.add_arguments = _add_loss_arguments
 
 
 def crisp_grpo_loss_function(args, batch, logits, sum_of_sample_mean):
@@ -168,3 +202,6 @@ def crisp_grpo_loss_function(args, batch, logits, sum_of_sample_mean):
     policy_loss, policy_log = policy_loss_function(args, batch, logits, sum_of_sample_mean)
     reverse_kl, kl_log = crisp_topk_loss_function(args, batch, logits, sum_of_sample_mean)
     return policy_loss + args.opd_kl_coef * reverse_kl, policy_log | kl_log
+
+
+crisp_grpo_loss_function.add_arguments = _add_loss_arguments
