@@ -9,6 +9,10 @@ class WandbConfig(BaseConfig):
 
     # wandb parameters
     use_wandb: A[bool, Arg()] = False
+    wandb_opsd_profile: A[
+        bool,
+        Arg(help="Log only approved recipe fields and numeric metrics; disable automatic host/code/log capture."),
+    ] = False
     wandb_mode: A[
         str | None,
         Arg(

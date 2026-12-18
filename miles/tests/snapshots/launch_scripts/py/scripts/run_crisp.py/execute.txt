@@ -1,0 +1,107 @@
+### 0
+pkill -9 sglang; sleep 3; ray stop
+  --force; pkill -9 ray; pkill -9 miles; sleep 3; pkill -9 ray; pkill -9 miles; pkill -9 redis; true; 
+
+### 1
+export PYTHONUNBUFFERED=1 && ray start
+  --head
+  --node-ip-address 127.0.0.1
+  --num-gpus 4
+  --disable-usage-stats
+
+### 2
+mkdir -p /root/shared_data/260101-000000-000 && CUDA_VISIBLE_DEVICES=7 nohup python3 -m sglang.launch_server
+  --model-path /root/models/Qwen3-8B
+  --host 127.0.0.1
+  --port 13141
+  --mem-fraction-static 0.6
+  --disable-radix-cache  > /root/shared_data/260101-000000-000/teacher.log 2>&1 & timeout 1800 bash -c 'until curl -sf http://127.0.0.1:13141/health_generate > /dev/null; do sleep 5; done'
+
+### 3
+nvidia-smi topo -m 2>/dev/null | grep -o 'NV[0-9][0-9]*' | wc -l
+
+### 4
+[launcher lifetime] ray job submit
+  --address=http://127.0.0.1:8265
+  --runtime-env-json='{"env_vars": {"PYTHONUNBUFFERED": "1", "CUDA_DEVICE_MAX_CONNECTIONS": "1", "NCCL_NVLS_ENABLE": "0", "no_proxy": "127.0.0.1,127.0.0.1", "MASTER_ADDR": "127.0.0.1", "PYTHONPATH": "<REPO_ROOT>:/root/Megatron-LM:/frozen/pythonpath"}}'
+  -- python3 <REPO_ROOT>/train.py
+  --swiglu
+  --num-layers 36
+  --hidden-size 4096
+  --ffn-hidden-size 12288
+  --num-attention-heads 32
+  --group-query-attention
+  --num-query-groups 8
+  --use-rotary-position-embeddings
+  --disable-bias-linear
+  --normalization RMSNorm
+  --norm-epsilon 1e-6
+  --rotary-base 1000000
+  --vocab-size 151936
+  --kv-channels 128
+  --qk-layernorm
+  --untie-embeddings-and-output-weights
+  --hf-checkpoint /root/models/Qwen3-8B
+  --load /root/models/Qwen3-8B
+  --megatron-to-hf-mode bridge
+  --finetune
+  --no-load-optim
+  --no-load-rng
+  --save-interval 50
+  --save-hf '/root/shared_data/260101-000000-000/hf/step_{rollout_id}'
+  --custom-megatron-post-save-hook-path miles.rollout.crisp.refresh_teacher
+  --crisp-teacher-url http://127.0.0.1:13141
+  --prompt-data /root/datasets/crisp-concise.jsonl
+  --input-key problem
+  --metadata-key metadata
+  --custom-generate-function-path miles.rollout.crisp.generate
+  --rollout-shuffle
+  --num-rollout 2
+  --rollout-batch-size 32
+  --n-samples-per-prompt 1
+  --rollout-max-response-len 8192
+  --rollout-temperature 1.0
+  --rollout-top-p 1.0
+  --rollout-top-k -1
+  --rollout-seed 42
+  --save-debug-rollout-data '/root/shared_data/260101-000000-000/rollouts/{rollout_id}.pt'
+  --custom-rm-path miles.rollout.crisp.reward_func
+  --custom-reward-post-process-path miles.rollout.crisp.post_process_rewards
+  --rm-url http://127.0.0.1:13141/generate
+  --loss-type custom_loss
+  --custom-loss-function-path miles.backends.training_utils.loss.hub.crisp_topk.crisp_topk_loss_function
+  --disable-compute-advantages-and-returns
+  --calculate-per-token-loss
+  --opd-log-prob-top-k 128
+  --optimizer adam
+  --lr 1e-06
+  --lr-decay-style constant
+  --weight-decay 0.01
+  --adam-beta1 0.9
+  --adam-beta2 0.999
+  --adam-eps 1e-8
+  --clip-grad 1.0
+  --tensor-model-parallel-size 2
+  --pipeline-model-parallel-size 1
+  --context-parallel-size 1
+  --global-batch-size 32
+  --use-dynamic-batch-size
+  --max-tokens-per-gpu 10240
+  --seq-length 10240
+  --actor-num-nodes 1
+  --actor-num-gpus-per-node 4
+  --num-gpus-per-node 4
+  --colocate
+  --train-backend megatron
+  --rollout-num-gpus-per-engine 1
+  --sglang-mem-fraction-static 0.4
+  --seed 1234
+  --attention-dropout 0
+  --hidden-dropout 0
+  --accumulate-allreduce-grads-in-fp32
+  --attention-softmax-in-fp32
+  --deploy-component all
+
+### 5
+ray stop
+  --force

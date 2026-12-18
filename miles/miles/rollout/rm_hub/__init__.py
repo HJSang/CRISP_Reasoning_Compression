@@ -10,6 +10,7 @@ from miles.utils.function_registry import load_function
 from miles.utils.types import Sample
 
 from .deepscaler import get_deepscaler_rule_based_reward, get_gemma_math_reward
+from .dual_path_math import async_dual_path_score
 from .f1 import f1_score
 from .gpqa import compute_gpqa_reward
 from .math_dapo_utils import compute_score as compute_score_dapo
@@ -110,6 +111,8 @@ async def rule_based_rm(args, sample: Sample, **kwargs):
         return get_gemma_math_reward(response, label)
     elif rm_type == "dapo":
         return compute_score_dapo(response, label)
+    elif rm_type == "dual_path_math":
+        return await async_dual_path_score(response, label)
     elif rm_type == "math":
         # Intentional verl-aligned grading: extracts the last \boxed{} from the full response without
         # stripping thinking tags (use `deepscaler` for strict post-reasoning grading).

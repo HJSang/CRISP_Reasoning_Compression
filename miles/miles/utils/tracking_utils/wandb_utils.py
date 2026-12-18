@@ -1,6 +1,7 @@
 import logging
 import os
 from copy import deepcopy
+from pathlib import Path
 
 import wandb
 from wandb.sdk.lib.runid import generate_id
@@ -9,6 +10,7 @@ from miles.utils.args.utils import config_values
 from miles.utils.audit_utils.config_snapshot.dumper import ConfigSnapshotDumper
 from miles.utils.audit_utils.config_snapshot.enabled import SNAPSHOT_TESTING_ENABLED
 from miles.utils.env_report.launcher_report import read_launcher_report
+from miles.utils.tracking_utils import opsd_wandb
 
 logger = logging.getLogger(__name__)
 
@@ -27,6 +29,16 @@ def _is_offline_mode(args) -> bool:
 
 def _wandb_settings(**kwargs):
     return wandb.Settings(init_timeout=300.0, **kwargs)
+
+
+def _opsd_recipe_values(args) -> dict:
+    """Flat argument values for the restricted profile: the component config plus its training backend's."""
+    values = config_values(args)
+    if (raw_megatron := values.get("raw_megatron")) is not None:
+        values |= raw_megatron.base_args
+    if (backend := values.get("backend")) is not None:
+        values |= vars(backend)
+    return values
 
 
 def init_wandb_primary(args):
@@ -80,17 +92,29 @@ def init_wandb_primary(args):
         init_kwargs["dir"] = args.wandb_dir
         logger.info(f"W&B logs will be stored in: {args.wandb_dir}")
 
+    if args.wandb_opsd_profile:
+        init_kwargs["settings"] = opsd_wandb.settings(primary=True, mode="offline" if offline else "shared")
+        init_kwargs["name"] = opsd_wandb.run_name(args.wandb_group, seed=_opsd_recipe_values(args)["seed"])
+
     wandb.init(**init_kwargs)
 
     _init_wandb_common()
 
     # Set wandb_run_id in args for easy access throughout the training process
     args.wandb_run_id = wandb.run.id
+    if args.wandb_opsd_profile:
+        # The run link is a private operational record kept beside the run outputs.
+        if args.save is not None:
+            opsd_wandb.save_run_link(Path(args.save).parent, wandb.run)
+        elif args.save_hf is not None:
+            opsd_wandb.save_run_link(Path(args.save_hf).parent.parent, wandb.run)
     if SNAPSHOT_TESTING_ENABLED:
         ConfigSnapshotDumper.dump(stage="tracking_config", config={"args": args})
 
 
 def _compute_config_for_logging(args):
+    if args.wandb_opsd_profile:
+        return opsd_wandb.config(_opsd_recipe_values(args))
     output = deepcopy(config_values(args))
 
     whitelist_env_vars = [
@@ -146,7 +170,7 @@ def init_wandb_secondary(args, router_addr=None):
         "id": wandb_run_id,
         "entity": args.wandb_team,
         "project": args.wandb_project,
-        "config": config_values(args),
+        "config": _compute_config_for_logging(args) if args.wandb_opsd_profile else config_values(args),
         "reinit": True,
         "settings": _wandb_settings(**settings_kwargs),
     }
@@ -155,6 +179,12 @@ def init_wandb_secondary(args, router_addr=None):
     if args.wandb_dir:
         os.makedirs(args.wandb_dir, exist_ok=True)
         init_kwargs["dir"] = args.wandb_dir
+
+    if args.wandb_opsd_profile:
+        init_kwargs["settings"] = opsd_wandb.settings(primary=False, mode="offline" if offline else "shared")
+        # Ray forwards the primary process's environment. Shared-mode writers need separate SDK services even
+        # though they join the same hosted run.
+        os.environ.pop("WANDB_SERVICE", None)
 
     wandb.init(**init_kwargs)
 

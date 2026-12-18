@@ -91,7 +91,8 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
                 await model.offload()
 
         # Persist data progress before model saving publishes the latest checkpoint.
-        await rollout_executor.save(rollout_id, save_subdir=save_subdir)
+        if args.save is not None:  # an HF-export-only run (--save-hf) has no orchestration checkpoint
+            await rollout_executor.save(rollout_id, save_subdir=save_subdir)
         # saved in critic-only steps too: a resume restores the actor and the critic to the same rollout
         await save_training_model(actor_model)
         if args.use_critic:

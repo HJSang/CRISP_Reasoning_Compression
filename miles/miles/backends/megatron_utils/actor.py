@@ -936,6 +936,10 @@ class MegatronTrainRayActor(TrainRayActor):
                 # because we may need normalize the whole rollout.
                 compute_advantages_and_returns(self.args, rollout_data)
                 log_train_advantage_computation_event(rollout_data)
+            else:
+                # A colocated offload empties the GPU copy of the weights, and only this restore brings them back:
+                # without it the update would run on zeroed weights.
+                self._switch_model("actor")
 
             if self.rollout_data_postprocess is not None:
                 fn_args = compute_custom_function_config(self.args, self.args.rollout_data_postprocess_path)
@@ -1025,21 +1029,23 @@ class MegatronTrainRayActor(TrainRayActor):
 
         self._finalize_pending_async_save()
 
-        save_root = self._async_save_root = self._save_root(save_subdir)
-        with _megatron_saving_into(self.args.backend, save_root):
-            save(
-                self.args,
-                rollout_id,
-                self.model,
-                self.optimizer,
-                self.opt_param_scheduler,
-                adapter_slots=self.adapter_slots,
-                schedule_first_rollout=self._schedule_first_rollout,
-            )
-        if not is_lora_model(self.model):
-            self._unsynced_save = (save_root, rollout_id)
-        if not self.args.backend.async_save:
-            self._fsync_finished_save()
+        save_root = None
+        if self.args.backend.save is not None:  # an HF-export-only run (--save-hf) writes no native checkpoint
+            save_root = self._async_save_root = self._save_root(save_subdir)
+            with _megatron_saving_into(self.args.backend, save_root):
+                save(
+                    self.args,
+                    rollout_id,
+                    self.model,
+                    self.optimizer,
+                    self.opt_param_scheduler,
+                    adapter_slots=self.adapter_slots,
+                    schedule_first_rollout=self._schedule_first_rollout,
+                )
+            if not is_lora_model(self.model):
+                self._unsynced_save = (save_root, rollout_id)
+            if not self.args.backend.async_save:
+                self._fsync_finished_save()
 
         if self.args.save_hf is not None and self.role == "actor":
             assert self.snapshot_publisher is not None, "HF export requires a snapshot publisher"
@@ -1060,7 +1066,11 @@ class MegatronTrainRayActor(TrainRayActor):
 
             from miles.utils.function_registry import load_function
 
-            checkpoint_dir = get_checkpoint_name(save_root, rollout_id, return_base_dir=True)
+            checkpoint_dir = (
+                get_checkpoint_name(save_root, rollout_id, return_base_dir=True)
+                if save_root is not None
+                else None
+            )
             hf_checkpoint_dir = (
                 self.args.save_hf.format(rollout_id=rollout_id)
                 if self.args.save_hf is not None and self.role == "actor"

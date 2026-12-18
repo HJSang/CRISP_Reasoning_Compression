@@ -199,6 +199,10 @@ def _merge_turns(turns: list[Sample], tokenizer) -> Sample:
         rollout_sampling_mask=merge_sampling_masks(turns, observations),
         teacher_log_probs=_merge_optional_per_token("teacher_log_probs"),
         opd_reverse_kl=_merge_optional_per_token("opd_reverse_kl"),
+        # The teacher scores a sample after its turns are merged, so these are still unset here.
+        teacher_topk_token_ids=_merge_equal_value("teacher_topk_token_ids"),
+        teacher_topk_log_probs=_merge_equal_value("teacher_topk_log_probs"),
+        crisp_kl_weight=_merge_equal_value("crisp_kl_weight"),
         rollout_routed_experts=last.rollout_routed_experts,
         rollout_indexer_topk=last.rollout_indexer_topk,
         rollout_store_plan=store_plan,
