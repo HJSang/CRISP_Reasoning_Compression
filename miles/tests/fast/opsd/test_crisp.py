@@ -694,3 +694,42 @@ def test_late_anchor_ramps_down_compression_on_long_positions(monkeypatch):
         path="miles.backends.training_utils.loss.hub.crisp_topk.crisp_topk_loss_function",
     )
     assert {"crisp_late_anchor_start", "crisp_late_anchor_end"} <= set(cfg.model_fields)
+
+
+def test_lora_checkpoint_service_and_s3_upload_wiring(monkeypatch, tmp_path):
+    from miles.utils.checkpoint_service.manifest import commit_step, compute_attempt_dir
+    from scripts.run_crisp import ScriptArgs
+
+    # Launcher wires checkpoint service + S3 upload + remote resume cleanly under LoRA.
+    train_args, teacher_command = _launch(
+        monkeypatch,
+        save_upload_uri="s3://my-bucket/crisp/run1",
+        save_upload_allow_user_credentials=True,
+        keep_recent_checkpoints=2,
+        lora_adapter_path="s3://my-bucket/crisp/run0",
+        load_download_dir="/workspace/ckpt-downloads",
+    )
+    assert teacher_command is None
+    for expected in (
+        "--custom-checkpointer-path miles.utils.checkpoint_service.plugin.create_checkpointer ",
+        "--save-upload-uri s3://my-bucket/crisp/run1 ",
+        "--save-upload-allow-user-credentials ",
+        "--keep-recent-checkpoints 2 ",
+        "--lora-adapter-path s3://my-bucket/crisp/run0 ",
+        "--load-download-dir /workspace/ckpt-downloads ",
+    ):
+        assert expected in train_args
+
+    with pytest.raises(ValueError, match="post-save hook"):
+        ScriptArgs(train_mode="full", refresh_teacher=True, save_upload_uri="s3://b/p")
+
+    # newest_saved_adapter reads only committed steps when _manifests is present.
+    attempt = compute_attempt_dir(str(tmp_path), step=49, attempt="run-a1")
+    adapter = attempt / "iter_0000049" / "adapter"
+    adapter.mkdir(parents=True)
+    (adapter / "adapter_config.json").write_text("{}")
+    (adapter / "adapter_model.safetensors").write_bytes(b"ok")
+    (tmp_path / "_manifests").mkdir()
+    assert crisp.newest_saved_adapter(str(tmp_path)) is None  # not committed yet
+    commit_step(str(tmp_path), step=49, attempt="run-a1", run_uuid="run-a1", parts=["save"], files={"save": []})
+    assert crisp.newest_saved_adapter(str(tmp_path)) == (49, str(adapter))

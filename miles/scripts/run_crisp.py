@@ -46,6 +46,11 @@ Args:
   --teacher-top-k: Teacher tokens kept per position; 0 switches to sampled-token Miles OPD.
   --train-mode: Train a LoRA adapter (lora, default) or all parameters (full).
   --lora-rank / --lora-alpha / --lora-dropout / --target-modules: LoRA adapter configuration.
+  --checkpoint-service / --save-upload-uri: Enable Miles' manifest checkpoint service and optional background
+      S3/GCS upload (``s3://bucket/prefix``) of committed LoRA checkpoints (requires ``--train-mode lora`` when
+      refreshing the teacher).
+  --lora-adapter-path / --load-download-dir: Resume a LoRA run from a local checkpoint service root, adapter
+      directory, or remote ``s3://`` prefix.
   --teacher-gpu / --teacher-port / --teacher-mem-fraction: External teacher server placement (used for --train-mode full or --teacher-model-name).
   --tensor-parallel-size / --num-gpus-per-node: Training and rollout layout.
   --recompute / --no-recompute: Recompute activations in the backward pass (long sequences).
@@ -92,6 +97,12 @@ class ScriptArgs(U.ExecuteTrainConfig):
     lora_dropout: float = 0.0
     target_modules: str = "all-linear"
     lora_base_cpu_backup: bool = True
+    checkpoint_service: bool = False
+    save_upload_uri: str = ""
+    save_upload_allow_user_credentials: bool = False
+    keep_recent_checkpoints: int | None = None
+    lora_adapter_path: str = ""
+    load_download_dir: str = ""
     teacher_gpu: int = 7
     teacher_port: int = 13141
     teacher_mem_fraction: float = 0.6
@@ -142,10 +153,25 @@ class ScriptArgs(U.ExecuteTrainConfig):
             raise ValueError("GRPO + CRISP needs the top-k teacher signal and a batch of whole prompt groups")
         if self.kl_pass_rate_weight and not self.grpo_group_size:
             raise ValueError("--kl-pass-rate-weight needs graded prompt groups (--grpo-group-size)")
+        if self.uses_checkpoint_service and (not self.is_lora) and self.refresh_teacher:
+            raise ValueError(
+                "Checkpoint service cannot run full-parameter --refresh-teacher (post-save hook); use --train-mode lora"
+            )
+        if self.lora_adapter_path and not self.is_lora:
+            raise ValueError("--lora-adapter-path requires --train-mode lora")
 
     @property
     def is_lora(self) -> bool:
         return self.train_mode == "lora"
+
+    @property
+    def uses_checkpoint_service(self) -> bool:
+        return (
+            self.checkpoint_service
+            or bool(self.save_upload_uri)
+            or bool(self.load_download_dir)
+            or "://" in self.lora_adapter_path
+        )
 
     @property
     def uses_external_teacher(self) -> bool:
@@ -292,6 +318,18 @@ def execute(args: ScriptArgs):
             source = f"--hf-checkpoint {model} --megatron-to-hf-mode bridge "
         save_dir = shlex.quote(args.checkpoint_dir)
         checkpoint = f"{source}--save {save_dir} --save-interval {args.teacher_update_interval} "
+        if args.uses_checkpoint_service:
+            checkpoint += "--custom-checkpointer-path miles.utils.checkpoint_service.plugin.create_checkpointer "
+            if args.save_upload_uri:
+                checkpoint += f"--save-upload-uri {shlex.quote(args.save_upload_uri)} "
+            if args.save_upload_allow_user_credentials:
+                checkpoint += "--save-upload-allow-user-credentials "
+        if args.keep_recent_checkpoints is not None:
+            checkpoint += f"--keep-recent-checkpoints {args.keep_recent_checkpoints} "
+        if args.lora_adapter_path:
+            checkpoint += f"--lora-adapter-path {shlex.quote(args.lora_adapter_path)} "
+        if args.load_download_dir:
+            checkpoint += f"--load-download-dir {shlex.quote(args.load_download_dir)} "
         lora = (
             f"--lora-rank {args.lora_rank} --lora-alpha {args.lora_alpha} --lora-dropout {args.lora_dropout} "
             f'--target-modules "{args.target_modules}" --no-gradient-accumulation-fusion '

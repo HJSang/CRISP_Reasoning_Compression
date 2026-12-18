@@ -240,10 +240,27 @@ async def reward_func(args: Namespace, sample: Sample, **kwargs: Any) -> dict[st
 
 
 def newest_saved_adapter(save_dir: str) -> tuple[int, str] | None:
-    """(iteration, dir) of the newest ``iter_N/adapter`` whose PEFT export is written, or None before any save."""
+    """(iteration, dir) of the newest ``iter_N/adapter`` whose PEFT export is written, or None before any save.
+
+    Supports both plain ``--save`` directories and ``checkpoint_service`` roots (reading ``_manifests`` first
+    so only fully committed steps are loaded).
+    """
+    root = Path(save_dir)
+    if (root / "_manifests").is_dir():
+        from miles.utils.checkpoint_service.adapter import adapter_path
+        from miles.utils.checkpoint_service.manifest import compute_attempt_dir, resolve_committed_attempt
+
+        committed = resolve_committed_attempt(str(root), step=None)
+        if committed is None:
+            return None
+        attempt_dir = compute_attempt_dir(str(root), step=committed.step, attempt=committed.attempt)
+        adapter = adapter_path(attempt_dir, committed.step)
+        if (adapter / "adapter_config.json").is_file() and (adapter / "adapter_model.safetensors").is_file():
+            return committed.step, str(adapter)
+        return None
     saved = [
         (int(path.parent.name.removeprefix("iter_")), str(path))
-        for path in Path(save_dir).glob("iter_*/adapter")
+        for path in root.glob("iter_*/adapter")
         # the PEFT files follow the commit of the dir, so a dir without them is still being written
         if (path / "adapter_config.json").is_file() and (path / "adapter_model.safetensors").is_file()
     ]
