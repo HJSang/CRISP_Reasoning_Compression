@@ -10,17 +10,9 @@ export PYTHONUNBUFFERED=1 && ray start
   --disable-usage-stats
 
 ### 2
-mkdir -p /root/shared_data/260101-000000-000 && CUDA_VISIBLE_DEVICES=7 nohup python3 -m sglang.launch_server
-  --model-path /root/models/Qwen3-8B
-  --host 127.0.0.1
-  --port 13141
-  --mem-fraction-static 0.6
-  --disable-radix-cache  > /root/shared_data/260101-000000-000/teacher.log 2>&1 & timeout 1800 bash -c 'until curl -sf http://127.0.0.1:13141/health_generate > /dev/null; do sleep 5; done'
-
-### 3
 nvidia-smi topo -m 2>/dev/null | grep -o 'NV[0-9][0-9]*' | wc -l
 
-### 4
+### 3
 [launcher lifetime] ray job submit
   --address=http://127.0.0.1:8265
   --runtime-env-json='{"env_vars": {"PYTHONUNBUFFERED": "1", "CUDA_DEVICE_MAX_CONNECTIONS": "1", "NCCL_NVLS_ENABLE": "0", "no_proxy": "127.0.0.1,127.0.0.1", "MASTER_ADDR": "127.0.0.1", "PYTHONPATH": "<REPO_ROOT>:/root/Megatron-LM:/frozen/pythonpath"}}'
@@ -42,15 +34,15 @@ nvidia-smi topo -m 2>/dev/null | grep -o 'NV[0-9][0-9]*' | wc -l
   --qk-layernorm
   --untie-embeddings-and-output-weights
   --hf-checkpoint /root/models/Qwen3-8B
-  --load /root/models/Qwen3-8B
   --megatron-to-hf-mode bridge
-  --finetune
-  --no-load-optim
-  --no-load-rng
+  --save /root/shared_data/260101-000000-000/checkpoints
   --save-interval 50
-  --save-hf '/root/shared_data/260101-000000-000/hf/step_{rollout_id}'
-  --custom-megatron-post-save-hook-path miles.rollout.crisp.refresh_teacher
-  --crisp-teacher-url http://127.0.0.1:13141
+  --lora-rank 16
+  --lora-alpha 32
+  --lora-dropout 0.0
+  --target-modules all-linear
+  --no-gradient-accumulation-fusion
+  --lora-base-cpu-backup
   --prompt-data /root/datasets/crisp-concise.jsonl
   --input-key problem
   --metadata-key metadata
@@ -67,14 +59,14 @@ nvidia-smi topo -m 2>/dev/null | grep -o 'NV[0-9][0-9]*' | wc -l
   --save-debug-rollout-data '/root/shared_data/260101-000000-000/rollouts/{rollout_id}.pt'
   --custom-rm-path miles.rollout.crisp.reward_func
   --custom-reward-post-process-path miles.rollout.crisp.post_process_rewards
-  --rm-url http://127.0.0.1:13141/generate
+  --crisp-teacher-adapter-dir /root/shared_data/260101-000000-000/checkpoints
   --loss-type custom_loss
   --custom-loss-function-path miles.backends.training_utils.loss.hub.crisp_topk.crisp_topk_loss_function
   --disable-compute-advantages-and-returns
   --calculate-per-token-loss
   --opd-log-prob-top-k 128
   --optimizer adam
-  --lr 1e-06
+  --lr 1e-05
   --lr-decay-style constant
   --weight-decay 0.01
   --adam-beta1 0.9
@@ -95,6 +87,9 @@ nvidia-smi topo -m 2>/dev/null | grep -o 'NV[0-9][0-9]*' | wc -l
   --train-backend megatron
   --rollout-num-gpus-per-engine 1
   --sglang-mem-fraction-static 0.4
+  --sglang-lora-backend triton
+  --sglang-max-lora-rank 16
+  --sglang-disable-radix-cache
   --seed 1234
   --attention-dropout 0
   --hidden-dropout 0
@@ -102,6 +97,6 @@ nvidia-smi topo -m 2>/dev/null | grep -o 'NV[0-9][0-9]*' | wc -l
   --attention-softmax-in-fp32
   --deploy-component all
 
-### 5
+### 4
 ray stop
   --force

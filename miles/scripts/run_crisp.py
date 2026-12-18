@@ -1,12 +1,14 @@
 """CRISP on Miles: on-policy self-distillation toward a conciseness-instructed SGLang teacher.
 
-The student samples from the unchanged question on the rollout engines. A second
-SGLang server, the teacher, scores those tokens after the question with a
-conciseness instruction. It returns its top --teacher-top-k log-probabilities per
-position, and training minimizes KL(student || teacher) over those tokens plus one
-bucket for the rest of the vocabulary. By default the teacher holds the student's
-model and every --teacher-update-interval updates the student is exported and
-loaded into it.
+The student samples from the unchanged question on the rollout engines. By default (``--train-mode lora``)
+the student trains a LoRA adapter and the rollout engines themselves serve as the teacher: they score the
+student's tokens after the conciseness-instructed prompt using their frozen base weights, and every
+``--teacher-update-interval`` updates the saved adapter (``iter_N/adapter``) is loaded into the engines as
+the refreshed teacher (no extra teacher GPU needed; radix cache is disabled on the scoring engines). Under
+``--train-mode full`` or when ``--teacher-model-name`` names a different teacher model, a second SGLang
+server on ``--teacher-gpu`` scores the student's tokens with ``--disable-radix-cache``. Training minimizes
+KL(student || teacher) over the teacher's top ``--teacher-top-k`` tokens plus one bucket for the rest of
+the vocabulary.
 
 Two variants share this recipe:
   --teacher-model-name: a stronger teacher with the student's tokenizer (for example
@@ -42,7 +44,9 @@ Args:
   --teacher-update-interval: Updates between HF exports of the student.
   --refresh-teacher / --no-refresh-teacher: Load each export into the teacher, or keep the teacher fixed.
   --teacher-top-k: Teacher tokens kept per position; 0 switches to sampled-token Miles OPD.
-  --teacher-gpu / --teacher-port / --teacher-mem-fraction: Where the teacher server runs.
+  --train-mode: Train a LoRA adapter (lora, default) or all parameters (full).
+  --lora-rank / --lora-alpha / --lora-dropout / --target-modules: LoRA adapter configuration.
+  --teacher-gpu / --teacher-port / --teacher-mem-fraction: External teacher server placement (used for --train-mode full or --teacher-model-name).
   --tensor-parallel-size / --num-gpus-per-node: Training and rollout layout.
   --recompute / --no-recompute: Recompute activations in the backward pass (long sequences).
   --calculate-per-token-loss / --no-calculate-per-token-loss: Weight every response token equally instead of
@@ -63,6 +67,7 @@ import shlex
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Literal
 
 import typer
 
@@ -81,6 +86,12 @@ class ScriptArgs(U.ExecuteTrainConfig):
     dataset_name: str = "crisp-concise.jsonl"
     num_gpus_per_node: int = 4
     tensor_parallel_size: int = 2
+    train_mode: Literal["lora", "full"] = "lora"
+    lora_rank: int = 16
+    lora_alpha: int = 32
+    lora_dropout: float = 0.0
+    target_modules: str = "all-linear"
+    lora_base_cpu_backup: bool = True
     teacher_gpu: int = 7
     teacher_port: int = 13141
     teacher_mem_fraction: float = 0.6
@@ -108,7 +119,7 @@ class ScriptArgs(U.ExecuteTrainConfig):
     tito_model: str = "qwen3"
     max_seq_len: int = 32768
     session_server_workers: int = 8
-    lr: float = 1e-6
+    lr: float | None = None
     sglang_mem_fraction: float = 0.4
     seed: int = 1234
     rollout_seed: int = 42
@@ -117,7 +128,9 @@ class ScriptArgs(U.ExecuteTrainConfig):
     def __post_init__(self):
         if self.num_gpus_per_node % self.tensor_parallel_size:
             raise ValueError("The GPU count must be divisible by the tensor-parallel size")
-        if self.teacher_gpu < self.num_gpus_per_node:
+        if self.train_mode == "lora" and self.lora_rank < 1:
+            raise ValueError("LoRA training requires a positive --lora-rank")
+        if self.uses_external_teacher and self.teacher_gpu < self.num_gpus_per_node:
             raise ValueError("The teacher GPU must lie beyond the GPUs Ray takes for training and rollout")
         if self.teacher_update_interval < 1:
             raise ValueError("The teacher update interval must be positive; use --no-refresh-teacher to freeze it")
@@ -127,6 +140,24 @@ class ScriptArgs(U.ExecuteTrainConfig):
             raise ValueError("GRPO + CRISP needs the top-k teacher signal and a batch of whole prompt groups")
         if self.kl_pass_rate_weight and not self.grpo_group_size:
             raise ValueError("--kl-pass-rate-weight needs graded prompt groups (--grpo-group-size)")
+
+    @property
+    def is_lora(self) -> bool:
+        return self.train_mode == "lora"
+
+    @property
+    def uses_external_teacher(self) -> bool:
+        return (not self.is_lora) or self.teacher_model_name not in ("", self.model_name)
+
+    @property
+    def resolved_lr(self) -> float:
+        if self.lr is not None:
+            return self.lr
+        return 1e-5 if self.is_lora else 1e-6
+
+    @property
+    def checkpoint_dir(self) -> str:
+        return f"{self.run_dir}/checkpoints"
 
     @property
     def model_path(self) -> str:
@@ -244,29 +275,48 @@ def _episode_args(args: ScriptArgs) -> tuple[str, dict[str, str]]:
 def execute(args: ScriptArgs):
     model = shlex.quote(args.model_path)
     group_size = args.grpo_group_size or 1
-    if args.converted_checkpoint:
-        # Architectures Megatron-Bridge cannot map (the Qwen3.5 line) start from a converted checkpoint.
-        source = f"--hf-checkpoint {model} --ref-load {shlex.quote(args.model_path + '_torch_dist')} "
-    else:
-        source = f"--hf-checkpoint {model} --load {model} --megatron-to-hf-mode bridge "
-    checkpoint = (
-        f"{source}--finetune --no-load-optim --no-load-rng "
-        f"--save-interval {args.teacher_update_interval} "
-        f"--save-hf {shlex.quote(f'{args.run_dir}/hf/step_{{rollout_id}}')} "
-    )
-    if args.refresh_teacher:
-        checkpoint += (
-            "--custom-megatron-post-save-hook-path miles.rollout.crisp.refresh_teacher "
-            f"--crisp-teacher-url {args.teacher_url} "
+    if args.is_lora:
+        if args.converted_checkpoint:
+            source = f"--hf-checkpoint {model} --ref-load {shlex.quote(args.model_path + '_torch_dist')} "
+        else:
+            source = f"--hf-checkpoint {model} --megatron-to-hf-mode bridge "
+        save_dir = shlex.quote(args.checkpoint_dir)
+        checkpoint = f"{source}--save {save_dir} --save-interval {args.teacher_update_interval} "
+        lora = (
+            f"--lora-rank {args.lora_rank} --lora-alpha {args.lora_alpha} --lora-dropout {args.lora_dropout} "
+            f'--target-modules "{args.target_modules}" --no-gradient-accumulation-fusion '
+            + ("--lora-base-cpu-backup " if args.lora_base_cpu_backup else "")
         )
+    else:
+        if args.converted_checkpoint:
+            # Architectures Megatron-Bridge cannot map (the Qwen3.5 line) start from a converted checkpoint.
+            source = f"--hf-checkpoint {model} --ref-load {shlex.quote(args.model_path + '_torch_dist')} "
+        else:
+            source = f"--hf-checkpoint {model} --load {model} --megatron-to-hf-mode bridge "
+        checkpoint = (
+            f"{source}--finetune --no-load-optim --no-load-rng "
+            f"--save-interval {args.teacher_update_interval} "
+            f"--save-hf {shlex.quote(f'{args.run_dir}/hf/step_{{rollout_id}}')} "
+        )
+        if args.refresh_teacher:
+            checkpoint += (
+                "--custom-megatron-post-save-hook-path miles.rollout.crisp.refresh_teacher "
+                f"--crisp-teacher-url {args.teacher_url} "
+            )
+        lora = ""
     rollout = _rollout_args(
         data_path=f"{args.data_dir}/{args.dataset_name}", num_rollout=args.num_rollout,
         num_prompts=args.global_batch_size // group_size, group_size=group_size,
         response_length=args.response_length, rollout_seed=args.rollout_seed, run_dir=args.run_dir,
     )
-    teacher = _teacher_args(teacher_url=args.teacher_url)
+    if args.uses_external_teacher:
+        teacher = _teacher_args(teacher_url=args.teacher_url)
+    else:
+        teacher = _teacher_args(teacher_url=None)
+        if args.refresh_teacher:
+            teacher += f"--crisp-teacher-adapter-dir {shlex.quote(args.checkpoint_dir)} "
     optimizer = (
-        f"--optimizer adam --lr {args.lr!r} --lr-decay-style constant --weight-decay 0.01 "
+        f"--optimizer adam --lr {args.resolved_lr!r} --lr-decay-style constant --weight-decay 0.01 "
         "--adam-beta1 0.9 --adam-beta2 0.999 --adam-eps 1e-8 --clip-grad 1.0 "
     )
     parallel = (
@@ -279,6 +329,11 @@ def execute(args: ScriptArgs):
     if args.recompute:
         parallel += "--recompute-granularity full --recompute-method uniform --recompute-num-layers 1 "
     inference = f"--rollout-num-gpus-per-engine 1 --sglang-mem-fraction-static {args.sglang_mem_fraction} "
+    if args.is_lora:
+        inference += f"--sglang-lora-backend triton --sglang-max-lora-rank {args.lora_rank} "
+    if not args.uses_external_teacher:
+        # Rollout engines double as the scoring teacher; disable radix cache so teacher input_top_logprobs stay exact.
+        inference += "--sglang-disable-radix-cache "
     misc = (
         f"--seed {args.seed} --attention-dropout 0 --hidden-dropout 0 "
         "--accumulate-allreduce-grads-in-fp32 --attention-softmax-in-fp32 "
@@ -288,6 +343,7 @@ def execute(args: ScriptArgs):
     backend.execute_train(
         train_args=(
             checkpoint
+            + lora
             + rollout
             + episodes
             + teacher
@@ -303,7 +359,7 @@ def execute(args: ScriptArgs):
         megatron_path=args.megatron_path,
         num_gpus_per_node=args.num_gpus_per_node,
         job_lifetime="launcher",
-        before_ray_job_submit=lambda: _start_teacher(args, backend),
+        before_ray_job_submit=(lambda: _start_teacher(args, backend)) if args.uses_external_teacher else None,
         extra_env_vars=episode_env,
     )
 

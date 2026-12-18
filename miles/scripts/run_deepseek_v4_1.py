@@ -110,10 +110,11 @@ class ScriptArgs(U.ExecuteTrainConfig):
         self.colocate = self.rollout_num_nodes == 0
         self.actor_num_nodes = self.num_nodes - self.rollout_num_nodes
         self.actor_num_gpus_per_node = self.num_gpus_per_node
-        if self.crisp_teacher_update_interval and (
-            not self.crisp_data or self.skip_saving or self.train_mode != "lora"
-        ):
-            raise ValueError("--crisp-teacher-update-interval needs --crisp-data, --train-mode lora and --no-skip-saving")
+        if self.crisp_data:
+            # CRISP on DeepSeek-V4.1 uses LoRA so the rollout engines' frozen base serves as the teacher.
+            self.train_mode = "lora"
+        if self.crisp_teacher_update_interval and (not self.crisp_data or self.skip_saving):
+            raise ValueError("--crisp-teacher-update-interval needs --crisp-data and --no-skip-saving")
         if self.ep_size is None:
             self.ep_size = self.actor_num_nodes * self.num_gpus_per_node // self.pp_size
         if self.colocate:

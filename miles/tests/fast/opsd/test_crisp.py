@@ -215,8 +215,38 @@ def _launch(monkeypatch, **config):
     backend = SimpleNamespace(execute_train=lambda **kw: calls.append(kw), exec_command_cpu=calls.append)
     monkeypatch.setattr(ScriptArgs, "create_backend", lambda _: backend)
     execute(ScriptArgs(run_id="cell", **config))
-    calls[0]["before_ray_job_submit"]()
-    return calls[0]["train_args"], calls[1]
+    if calls[0]["before_ray_job_submit"] is not None:
+        calls[0]["before_ray_job_submit"]()
+    return calls[0]["train_args"], (calls[1] if len(calls) > 1 else None)
+
+
+def test_launcher_defaults_to_lora_with_engine_teacher_and_supports_full_mode(monkeypatch):
+    from scripts.run_crisp import ScriptArgs
+
+    with pytest.raises(ValueError, match="positive --lora-rank"):
+        ScriptArgs(lora_rank=0)
+    lora_args, teacher_command = _launch(monkeypatch)
+    assert teacher_command is None  # rollout engines themselves score as the teacher under LoRA
+    for expected in (
+        "--lora-rank 16 --lora-alpha 32 --lora-dropout 0.0 ",
+        '--target-modules "all-linear" --no-gradient-accumulation-fusion --lora-base-cpu-backup ',
+        "--save /root/shared_data/cell/checkpoints --save-interval 50 ",
+        "--crisp-teacher-adapter-dir /root/shared_data/cell/checkpoints ",
+        "--sglang-lora-backend triton --sglang-max-lora-rank 16 --sglang-disable-radix-cache ",
+        "--lr 1e-05 ",
+        "--calculate-per-token-loss ",
+    ):
+        assert expected in lora_args
+    for absent in ("--rm-url", "--save-hf", "refresh_teacher"):
+        assert absent not in lora_args
+
+    frozen_lora, frozen_teacher = _launch(monkeypatch, refresh_teacher=False)
+    assert frozen_teacher is None and "--crisp-teacher-adapter-dir" not in frozen_lora
+
+    full_args, full_teacher = _launch(monkeypatch, train_mode="full")
+    assert full_teacher is not None and "--disable-radix-cache " in full_teacher
+    assert "--lr 1e-06 " in full_args and "--lora-rank" not in full_args
+    assert "refresh_teacher --crisp-teacher-url http://127.0.0.1:13141 " in full_args
 
 
 def test_launcher_serves_a_stronger_teacher_only_without_refresh(monkeypatch):
@@ -225,9 +255,11 @@ def test_launcher_serves_a_stronger_teacher_only_without_refresh(monkeypatch):
     with pytest.raises(ValueError, match="cannot load student checkpoints"):
         ScriptArgs(teacher_model_name="Qwen3-14B")
     train_args, teacher_command = _launch(monkeypatch, teacher_model_name="Qwen3-14B", refresh_teacher=False)
+    assert teacher_command is not None
     assert "--model-path /root/models/Qwen3-14B " in teacher_command
     assert "--disable-radix-cache " in teacher_command
-    assert "--hf-checkpoint /root/models/Qwen3-8B " in train_args and "refresh_teacher" not in train_args
+    assert "--hf-checkpoint /root/models/Qwen3-8B " in train_args and "--lora-rank 16 " in train_args
+    assert "--rm-url http://127.0.0.1:13141/generate " in train_args and "refresh_teacher" not in train_args
 
 
 def test_launcher_grpo_recipe_groups_prompts_grades_them_and_keeps_the_teacher_signal(monkeypatch):
@@ -237,10 +269,11 @@ def test_launcher_grpo_recipe_groups_prompts_grades_them_and_keeps_the_teacher_s
         ScriptArgs(grpo_group_size=5)
     train_args, teacher_command = _launch(monkeypatch, grpo_group_size=4, recompute=True, response_length=16384,
                                           sequence_length=18432, max_tokens_per_gpu=18432)
-    assert "--disable-radix-cache " in teacher_command
+    assert teacher_command is None
+    assert "--sglang-disable-radix-cache " in train_args
     for expected in ("--rollout-batch-size 8 --n-samples-per-prompt 4 ", "crisp_grpo_loss_function ",
                      "--rm-type dual_path_math --label-key label ", "--calculate-per-token-loss ",
-                     "--opd-log-prob-top-k 128 --opd-kl-coef 1.0 ",
+                     "--opd-log-prob-top-k 128 --opd-kl-coef 1.0 ", "--lora-rank 16 ",
                      "--recompute-granularity full ", "--rollout-max-response-len 16384 "):
         assert expected in train_args
     assert "--disable-compute-advantages-and-returns" not in train_args
@@ -250,10 +283,11 @@ def test_launcher_grpo_recipe_groups_prompts_grades_them_and_keeps_the_teacher_s
     weighted, _ = _launch(monkeypatch, grpo_group_size=4, kl_pass_rate_weight=True)
     assert "--opd-kl-coef 1.0 --crisp-kl-pass-rate-weight " in weighted
     plain, plain_teacher = _launch(monkeypatch)
-    assert "--disable-radix-cache " in plain_teacher
+    assert plain_teacher is None
+    assert "--sglang-disable-radix-cache " in plain
     assert "--calculate-per-token-loss " in plain
     assert "--disable-compute-advantages-and-returns" in plain and "--rm-type" not in plain
-    assert "refresh_teacher --crisp-teacher-url http://127.0.0.1:13141 " in plain
+    assert "--crisp-teacher-adapter-dir /root/shared_data/cell/checkpoints " in plain
     assert "--custom-generate-function-path miles.rollout.crisp.generate " in plain
     per_sample, _ = _launch(monkeypatch, calculate_per_token_loss=False)
     assert "--calculate-per-token-loss" not in per_sample
