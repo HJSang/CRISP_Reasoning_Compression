@@ -2,6 +2,7 @@ from dataclasses import dataclass, field
 from typing import Literal
 
 import typer
+from scripts.run_crisp import _rollout_args, _teacher_args, _topk_loss_args
 
 import miles.utils.external_utils.command_utils as U
 
@@ -73,6 +74,13 @@ class ScriptArgs(U.ExecuteTrainConfig):
     enable_indexer_replay: bool = False
     train_deterministic: bool = True
     extra_args: str = ""
+    # rows from tools/opsd: train the CRISP recipe (scripts/run_crisp.py) instead of GRPO, with the rollout engines'
+    # frozen base as the teacher under the conciseness instruction
+    crisp_data: str = ""
+    crisp_batch_size: int = 32
+    crisp_top_k: int = 128
+    # 0 keeps the frozen base as teacher; M > 0 refreshes it from the adapter saved every M updates
+    crisp_teacher_update_interval: int = 0
 
     colocate: bool = field(init=False)
     actor_num_nodes: int = field(init=False)
@@ -86,6 +94,10 @@ class ScriptArgs(U.ExecuteTrainConfig):
         self.colocate = self.rollout_num_nodes == 0
         self.actor_num_nodes = self.num_nodes - self.rollout_num_nodes
         self.actor_num_gpus_per_node = self.num_gpus_per_node
+        if self.crisp_teacher_update_interval and (
+            not self.crisp_data or self.skip_saving or self.train_mode != "lora"
+        ):
+            raise ValueError("--crisp-teacher-update-interval needs --crisp-data, --train-mode lora and --no-skip-saving")
         if self.ep_size is None:
             self.ep_size = self.actor_num_nodes * self.num_gpus_per_node // self.pp_size
         if self.colocate:
@@ -183,7 +195,11 @@ def _train(args: ScriptArgs):
     ref_load = args.hf_checkpoint if args.load_from_hf else f"{args.model_dir}/{args.torch_dist_name}"
     ckpt_args = f"--hf-checkpoint {args.hf_checkpoint} " f"--ref-load {ref_load} "
     if not args.skip_saving:
-        ckpt_args += f"--load {load_save_path} --save {load_save_path} --save-interval 20 --save-retain-interval 20 "
+        save_interval = args.crisp_teacher_update_interval or 20
+        ckpt_args += (
+            f"--load {load_save_path} --save {load_save_path} "
+            f"--save-interval {save_interval} --save-retain-interval {save_interval} "
+        )
 
     rollout_args = (
         "--label-key label "
@@ -226,6 +242,14 @@ def _train(args: ScriptArgs):
                     "--n-samples-per-eval-prompt 1 --eval-max-response-len 256 "
                 )
 
+    if args.crisp_data:
+        # one response per prompt, scored by the engines' frozen base: no --rm-url names a teacher server
+        rollout_args = _rollout_args(
+            data_path=args.crisp_data, num_rollout=args.num_rollout, num_prompts=args.crisp_batch_size, group_size=1,
+            response_length=args.rollout_max_response_len, rollout_seed=42, run_dir=f"{args.save_dir}/{args.run_id}",
+        ) + f"--global-batch-size {args.crisp_batch_size} "
+        eval_args = ""
+
     perf_args = _parallel_args(args) + f"--micro-batch-size 1 --max-tokens-per-gpu {args.max_tokens_per_gpu} "
 
     grpo_args = (
@@ -236,6 +260,10 @@ def _train(args: ScriptArgs):
         "--eps-clip 0.2 "
         "--eps-clip-high 0.28 "
     )
+    if args.crisp_data:
+        grpo_args = _teacher_args(teacher_url=None) + _topk_loss_args(top_k=args.crisp_top_k)
+        if args.crisp_teacher_update_interval:
+            grpo_args += f"--crisp-teacher-adapter-dir {load_save_path} "
     lora_args = ""
     if is_lora:
         lora_args = (
@@ -369,7 +397,7 @@ def _train(args: ScriptArgs):
         f"{rollout_args} "
         f"{optimizer_args} "
         f"{grpo_args} "
-        f"{U.get_default_wandb_args(__file__, run_id=args.run_id)} "
+        f"{U.get_default_wandb_args(__file__, run_id=args.run_id, opsd_profile=bool(args.crisp_data))} "
         f"{perf_args} "
         f"{eval_args} "
         f"{sglang_args} "

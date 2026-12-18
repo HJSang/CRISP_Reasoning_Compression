@@ -157,6 +157,7 @@ def main():
     args = parser.parse_args()
 
     grade = letter_score if args.scoring == "letter" else load_grader(Path(args.grader))
+    grade("\\boxed{1}", "1")  # a grader with a missing dependency fails here, not after hours of generation
     rows = [json.loads(line) for line in Path(args.data).read_text().splitlines() if line.strip()]
     template = json.loads(Path(args.prompts_json).read_text())[args.prompt_template]
     if args.api == "chat":

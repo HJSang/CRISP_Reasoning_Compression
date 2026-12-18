@@ -514,6 +514,7 @@ def run_forward_backward_pass(
                 "opd_reverse_kl",
                 "teacher_topk_token_ids",
                 "teacher_topk_log_probs",
+                "crisp_kl_weights",
                 "rollout_mask_sums",
                 "loss_weights",
                 "target_tokens",

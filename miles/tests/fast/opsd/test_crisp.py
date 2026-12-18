@@ -12,6 +12,7 @@ import torch
 from miles.backends.training_utils.loss.hub.crisp_topk import topk_reverse_kl
 from miles.rollout import crisp
 from miles.rollout.crisp import encode_conversation, reasoning_mask
+from miles.utils.args.custom_function import _compute_config_class
 from miles.utils.tracking_utils import opsd_wandb
 from miles.utils.types import Sample
 
@@ -21,7 +22,10 @@ def _tokenizer():
         assert not tokenize and add_generation_prompt and enable_thinking
         return f"<user>{messages[0]['content']}<assistant>"
 
-    return SimpleNamespace(apply_chat_template=template, encode=lambda text, *, add_special_tokens: list(text.encode()))
+    # an empty name_or_path is a checkpoint without a DeepSeek config, so the tokenizer's own template renders
+    return SimpleNamespace(
+        apply_chat_template=template, encode=lambda text, *, add_special_tokens: list(text.encode()), name_or_path=""
+    )
 
 
 def test_prompts_are_templated_verbatim_in_thinking_mode():
@@ -35,7 +39,9 @@ def test_logged_conversations_render_with_their_tools_and_mask_the_loss_to_the_r
         calls.append((len(messages), tools))
         return "|".join(message["content"] for message in messages)
 
-    tokenizer = SimpleNamespace(apply_chat_template=template, encode=lambda text, *, add_special_tokens: list(text.encode()))
+    tokenizer = SimpleNamespace(
+        apply_chat_template=template, encode=lambda text, *, add_special_tokens: list(text.encode()), name_or_path=""
+    )
     history = [{"role": "system", "content": "S"}, {"role": "user", "content": "fix the bug"}]
     teacher = [{"role": "system", "content": "S brief"}, {"role": "user", "content": "fix the bug"}]
     tools = [{"type": "function"}]
@@ -84,7 +90,8 @@ def _args(**overrides):
                     opd_top_k_strategy="only-student", reward_key=None, rm_type=None, custom_rm_path="crisp",
                     advantage_estimator="grpo", rewards_normalization=True, grpo_std_normalization=True,
                     n_samples_per_prompt=1, sglang_router_request_timeout_secs=None, length_penalty_coeff=0.0,
-                    opd_teacher_urls=None, crisp_teacher_url="http://teacher:1")
+                    opd_teacher_urls=None, crisp_teacher_url="http://teacher:1", crisp_teacher_adapter_dir="",
+                    crisp_kl_pass_rate_weight=False)
     return Namespace(**(defaults | overrides))
 
 
@@ -142,6 +149,54 @@ def test_grpo_mode_grades_each_response_and_normalizes_rewards_within_the_prompt
     assert samples[0].teacher_topk_token_ids.shape == (2, 2)
 
 
+def test_pass_rate_weight_gives_each_response_its_prompt_groups_pass_rate(teacher_requests, monkeypatch):
+    async def rule_based(args, sample):
+        return {"score": 1.0 if sample.response == "right" else -1.0}
+
+    monkeypatch.setattr(crisp, "async_rm", rule_based)
+    args = _args(rm_type="dapo", crisp_kl_pass_rate_weight=True, n_samples_per_prompt=2)
+    responses = [(0, "right"), (0, "wrong"), (1, "wrong"), (1, "wrong")]
+    samples = [Sample(group_index=g, index=i, tokens=[1, 2, 7, 8], response_length=2, metadata={crisp._TEACHER_PROMPT_IDS: [1, 5]},
+                      response=r) for i, (g, r) in enumerate(responses)]
+    for sample in samples:
+        sample.reward = asyncio.run(crisp.reward_func(args, sample))
+    crisp.post_process_rewards(args, samples)
+    assert [s.crisp_kl_weight.tolist() for s in samples] == [[0.5], [0.5], [0.0], [0.0]]
+    with pytest.raises(ValueError, match="needs graded responses"):
+        crisp.post_process_rewards(_args(crisp_kl_pass_rate_weight=True), [samples[0]])
+
+
+def test_post_process_hook_config_carries_the_pass_rate_flag():
+    # each hook is called with only its own flags; a flag declared only on reward_func silently read as off
+    config_class = _compute_config_class(crisp.post_process_rewards, path="miles.rollout.crisp.post_process_rewards")
+    assert "crisp_kl_pass_rate_weight" in config_class.model_fields
+
+
+def test_topk_loss_scales_each_responses_reverse_kl_by_its_weight(monkeypatch):
+    from miles.backends.training_utils.loss.hub import crisp_topk
+
+    kl = [torch.tensor([1.0, 3.0]), torch.tensor([2.0])]
+
+    class Layout:  # two responses; the reduction is the sum of per-response token means
+        def map_logit_rows(self, logits, fn, side=None):
+            return {"reverse_kl": torch.cat(kl)}
+
+        def rows_at_positions(self, side):
+            return torch.cat([side(i, torch.arange(len(k))) for i, k in enumerate(kl)])
+
+        def sum_of_sample_mean(self, rows):
+            return sum(part.mean() for part in rows.split([len(k) for k in kl]))
+
+    monkeypatch.setattr(crisp_topk, "response_layout", lambda *_: Layout())
+    monkeypatch.setattr(crisp_topk, "get_parallel_state", lambda: SimpleNamespace(tp=SimpleNamespace(rank=0, size=1)))
+    batch = {"teacher_topk_token_ids": None, "teacher_topk_log_probs": None}
+    loss, log = crisp_topk.crisp_topk_loss_function(Namespace(), batch, torch.zeros(3, 4), None)
+    assert loss.item() == 4.0 and set(log) == {"opsd_reverse_kl"}
+    batch["crisp_kl_weights"] = [np.array([0.5], dtype=np.float32), np.array([0.0], dtype=np.float32)]
+    loss, log = crisp_topk.crisp_topk_loss_function(Namespace(), batch, torch.zeros(3, 4), None)
+    assert loss.item() == 1.0 and log["opsd_reverse_kl"].item() == 4.0  # 0.5 * mean(1, 3) + 0 * 2
+
+
 def test_grpo_loss_adds_the_weighted_reverse_kl_to_the_policy_loss(monkeypatch):
     from miles.backends.training_utils.loss.hub import crisp_topk
 
@@ -171,6 +226,7 @@ def test_launcher_serves_a_stronger_teacher_only_without_refresh(monkeypatch):
         ScriptArgs(teacher_model_name="Qwen3-14B")
     train_args, teacher_command = _launch(monkeypatch, teacher_model_name="Qwen3-14B", refresh_teacher=False)
     assert "--model-path /root/models/Qwen3-14B " in teacher_command
+    assert "--disable-radix-cache " in teacher_command
     assert "--hf-checkpoint /root/models/Qwen3-8B " in train_args and "refresh_teacher" not in train_args
 
 
@@ -179,17 +235,28 @@ def test_launcher_grpo_recipe_groups_prompts_grades_them_and_keeps_the_teacher_s
 
     with pytest.raises(ValueError, match="whole prompt groups"):
         ScriptArgs(grpo_group_size=5)
-    train_args, _ = _launch(monkeypatch, grpo_group_size=4, recompute=True, response_length=16384,
-                            sequence_length=18432, max_tokens_per_gpu=18432)
+    train_args, teacher_command = _launch(monkeypatch, grpo_group_size=4, recompute=True, response_length=16384,
+                                          sequence_length=18432, max_tokens_per_gpu=18432)
+    assert "--disable-radix-cache " in teacher_command
     for expected in ("--rollout-batch-size 8 --n-samples-per-prompt 4 ", "crisp_grpo_loss_function ",
-                     "--rm-type dapo --label-key label ", "--opd-log-prob-top-k 128 --opd-kl-coef 1.0 ",
+                     "--rm-type dual_path_math --label-key label ", "--calculate-per-token-loss ",
+                     "--opd-log-prob-top-k 128 --opd-kl-coef 1.0 ",
                      "--recompute-granularity full ", "--rollout-max-response-len 16384 "):
         assert expected in train_args
     assert "--disable-compute-advantages-and-returns" not in train_args
-    plain, _ = _launch(monkeypatch)
+    assert "--crisp-kl-pass-rate-weight" not in train_args
+    with pytest.raises(ValueError, match="needs graded prompt groups"):
+        ScriptArgs(kl_pass_rate_weight=True)
+    weighted, _ = _launch(monkeypatch, grpo_group_size=4, kl_pass_rate_weight=True)
+    assert "--opd-kl-coef 1.0 --crisp-kl-pass-rate-weight " in weighted
+    plain, plain_teacher = _launch(monkeypatch)
+    assert "--disable-radix-cache " in plain_teacher
+    assert "--calculate-per-token-loss " in plain
     assert "--disable-compute-advantages-and-returns" in plain and "--rm-type" not in plain
     assert "refresh_teacher --crisp-teacher-url http://127.0.0.1:13141 " in plain
     assert "--custom-generate-function-path miles.rollout.crisp.generate " in plain
+    per_sample, _ = _launch(monkeypatch, calculate_per_token_loss=False)
+    assert "--calculate-per-token-loss" not in per_sample
 
 
 def test_sampled_token_mode_stores_teacher_log_probs_through_miles_opd(teacher_requests):
@@ -376,6 +443,7 @@ def _episode_tokenizer():
         apply_chat_template=template,
         encode=lambda text, *, add_special_tokens: list(text.encode()),
         convert_tokens_to_ids=lambda token: 9,
+        name_or_path="",
     )
 
 
@@ -417,3 +485,148 @@ def test_rest_mass_gradient_matches_autograd_through_the_explicit_sum():
     kept = torch.ones(4, 10, dtype=torch.bool).scatter(-1, columns, False)[:, :9]
     torch.testing.assert_close(_MassOutside.apply(log_p, columns), (log_p.exp() * kept).sum(-1))
     assert torch.autograd.gradcheck(lambda x: _MassOutside.apply(x, columns), (log_p,))
+
+
+def test_lora_launcher_crisp_mode_swaps_grpo_for_the_engine_teacher_recipe(monkeypatch):
+    from scripts import run_glm5_3_flash_lora as lora
+
+    monkeypatch.delenv("WANDB_PROJECT", raising=False)
+    calls = []
+    monkeypatch.setattr(lora.ScriptArgs, "create_backend", lambda _: SimpleNamespace(execute_train=lambda **kw: calls.append(kw)))
+    lora._train(lora.ScriptArgs(model_name="GLM-5.3-Flash", crisp_data="/data/math.jsonl", num_rollout=100))
+    train_args = calls[0]["train_args"]
+    for expected in ("--prompt-data /data/math.jsonl --input-key problem ", "miles.rollout.crisp.generate ",
+                     "miles.rollout.crisp.reward_func ", "crisp_topk_loss_function ", "--calculate-per-token-loss ",
+                     "--opd-log-prob-top-k 128 ", "--rollout-batch-size 32 --n-samples-per-prompt 1 ",
+                     "--global-batch-size 32 ", "--lora-rank 16 "):
+        assert expected in train_args
+    # The launcher's own chat templating and grader are gone, and no teacher server is named: the engines score.
+    for absent in ("--apply-chat-template", "--rm-type", "--rm-url", "--advantage-estimator"):
+        assert absent not in train_args
+
+
+def test_teacher_scoring_falls_back_to_the_rollout_engines_without_a_teacher_server(teacher_requests):
+    sample = Sample(tokens=[1, 2, 7, 8], response_length=2, metadata={crisp._TEACHER_PROMPT_IDS: [1, 5]})
+    asyncio.run(crisp.reward_func(_args(rm_url=None, sglang_router_ip="10.0.0.1", sglang_router_port=3000), sample))
+    assert teacher_requests[0][0] == "http://10.0.0.1:3000/generate"
+
+
+def _save_adapter(save_dir, iteration, *, complete=True):
+    adapter = save_dir / f"iter_{iteration:07d}" / "adapter"
+    adapter.mkdir(parents=True)
+    (adapter / "adapter_config.json").write_text("{}")
+    if complete:
+        (adapter / "adapter_model.safetensors").write_bytes(b"")
+    return str(adapter)
+
+
+@pytest.fixture
+def engine_requests(monkeypatch):
+    """Teacher scoring and adapter loads against two engines behind the router, from a fresh teacher state."""
+    requests, load_ok = [], {"success": True}
+    monkeypatch.setattr(crisp, "_lora_teacher", {"iteration": None, "loop": None, "lock": None})
+
+    async def worker_urls(args):
+        return ["http://engine-0:1", "http://engine-1:1"]
+
+    async def post_json(url, payload, timeout_secs=None):
+        requests.append((url, payload))
+        return dict(load_ok) if url.endswith("/load_lora_adapter") else _teacher_reply(payload)
+
+    monkeypatch.setattr(crisp, "get_worker_urls", worker_urls)
+    monkeypatch.setattr(crisp.opd, "_post_json", post_json)
+    return requests, load_ok
+
+
+def test_lora_teacher_scores_with_the_newest_saved_adapter_loaded_once_into_every_engine(engine_requests, tmp_path):
+    requests, _ = engine_requests
+    args = _args(rm_url=None, sglang_router_ip="router", sglang_router_port=2, crisp_teacher_adapter_dir=str(tmp_path))
+
+    def score():
+        requests.clear()
+        sample = Sample(tokens=[1, 2, 7, 8], response_length=2, metadata={crisp._TEACHER_PROMPT_IDS: [1, 5]})
+        asyncio.run(crisp.reward_func(args, sample))  # a new event loop each time, as across rollouts
+        loads = [(url, payload) for url, payload in requests if url.endswith("/load_lora_adapter")]
+        (_, scored), = [(url, payload) for url, payload in requests if url == "http://router:2/generate"]
+        return loads, scored.get("lora_path")
+
+    # Before the first save the teacher is the frozen base, which is also the step-0 student.
+    assert score() == ([], None)
+    first = _save_adapter(tmp_path, 49)
+    loads, adapter = score()
+    assert adapter == crisp.TEACHER_ADAPTER_NAME
+    assert loads == [(f"http://engine-{i}:1/load_lora_adapter",
+                      {"lora_name": crisp.TEACHER_ADAPTER_NAME, "lora_path": first, "upsert": True}) for i in (0, 1)]
+    assert score() == ([], crisp.TEACHER_ADAPTER_NAME)  # already loaded
+    # A save whose PEFT export is still being written is not loaded yet.
+    _save_adapter(tmp_path, 99, complete=False)
+    assert score() == ([], crisp.TEACHER_ADAPTER_NAME)
+    (tmp_path / "iter_0000099" / "adapter" / "adapter_model.safetensors").write_bytes(b"")
+    loads, _ = score()
+    assert [payload["lora_path"] for _, payload in loads] == [str(tmp_path / "iter_0000099" / "adapter")] * 2
+
+
+def test_lora_teacher_refresh_stops_the_run_when_an_engine_rejects_the_adapter(engine_requests, tmp_path):
+    _, load_ok = engine_requests
+    load_ok["success"] = False
+    _save_adapter(tmp_path, 49)
+    args = _args(rm_url=None, sglang_router_ip="router", sglang_router_port=2, crisp_teacher_adapter_dir=str(tmp_path))
+    sample = Sample(tokens=[1, 2, 7, 8], response_length=2, metadata={crisp._TEACHER_PROMPT_IDS: [1, 5]})
+    with pytest.raises(RuntimeError, match="rejected the CRISP teacher adapter"):
+        asyncio.run(crisp.reward_func(args, sample))
+    with pytest.raises(ValueError, match="--rm-url"):
+        asyncio.run(crisp.reward_func(_args(crisp_teacher_adapter_dir=str(tmp_path)), sample))
+
+
+def test_lora_launchers_refresh_the_teacher_from_the_adapter_saved_every_interval(monkeypatch):
+    from scripts import run_glm5_3_flash_lora as lora
+
+    monkeypatch.delenv("WANDB_PROJECT", raising=False)
+    calls = []
+    monkeypatch.setattr(lora.ScriptArgs, "create_backend", lambda _: SimpleNamespace(execute_train=lambda **kw: calls.append(kw)))
+    lora._train(lora.ScriptArgs(model_name="GLM-5.3-Flash", crisp_data="/data/math.jsonl", run_id="r",
+                                skip_saving=False, crisp_teacher_update_interval=50))
+    lora._train(lora.ScriptArgs(model_name="GLM-5.3-Flash", crisp_data="/data/math.jsonl", run_id="r"))
+    refreshed, frozen = (call["train_args"] for call in calls)
+    assert "--save /root/shared_data/r/checkpoints --save-interval 50 " in refreshed
+    assert "--crisp-teacher-adapter-dir /root/shared_data/r/checkpoints " in refreshed
+    assert "--crisp-teacher-adapter-dir" not in frozen
+    with pytest.raises(ValueError, match="--no-skip-saving"):
+        lora.ScriptArgs(model_name="GLM-5.3-Flash", crisp_data="/data/math.jsonl", crisp_teacher_update_interval=50)
+
+
+def test_dual_path_math_grades_both_answer_line_and_boxed_equivalently():
+    pytest.importorskip("math_verify")
+    from miles.rollout.rm_hub import async_rm
+    from miles.rollout.rm_hub.dual_path_math import dual_path_score
+
+    assert dual_path_score("work...\nAnswer: 3816", "3816") == 1.0
+    assert dual_path_score("<think>work</think>\n\nTherefore \\boxed{3816}.", "3816") == 1.0
+    assert dual_path_score("Final: \\boxed{\\frac{1}{2}}", "0.5") == 1.0
+    assert dual_path_score("<think>work</think>\n\n\\boxed{3815}", "3816") == 0.0
+    assert dual_path_score("truncated before any answer", "3816") == 0.0
+
+    rm_args = Namespace(custom_rm_path=None, rm_type="dual_path_math")
+    sample = Sample(response="<think>ok</think>\n\\boxed{42}", label="42")
+    assert asyncio.run(async_rm(rm_args, sample)) == 1.0
+    wrong = Sample(response="<think>ok</think>\n\\boxed{41}", label="42")
+    assert asyncio.run(async_rm(rm_args, wrong)) == 0.0
+
+
+def test_per_token_loss_gives_equal_token_weight_across_short_and_long_responses(monkeypatch):
+    from miles.backends.training_utils.data import context_parallel
+
+    monkeypatch.setattr(
+        context_parallel,
+        "get_parallel_state",
+        lambda: SimpleNamespace(cp=SimpleNamespace(size=1)),
+    )
+    short_and_long = torch.tensor([1.0, 1.0, 1.0, 1.0, 1.0], requires_grad=True)  # lengths 1 and 4
+    masks = [torch.ones(1), torch.ones(4)]
+    per_sample = context_parallel.get_sum_of_sample_mean([2, 5], [1, 4], masks, calculate_per_token_loss=False)
+    per_token = context_parallel.get_sum_of_sample_mean([2, 5], [1, 4], masks, calculate_per_token_loss=True)
+
+    (g_sample,) = torch.autograd.grad(per_sample(short_and_long), short_and_long)
+    (g_token,) = torch.autograd.grad(per_token(short_and_long), short_and_long)
+    assert g_sample.tolist() == pytest.approx([1.0, 0.25, 0.25, 0.25, 0.25])  # 4x short-trace bias
+    assert g_token.tolist() == pytest.approx([1.0, 1.0, 1.0, 1.0, 1.0])  # unbiased per-token weight

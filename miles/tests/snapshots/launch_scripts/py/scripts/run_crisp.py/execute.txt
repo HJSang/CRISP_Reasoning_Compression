@@ -14,7 +14,8 @@ mkdir -p /root/shared_data/260101-000000-000 && CUDA_VISIBLE_DEVICES=7 nohup pyt
   --model-path /root/models/Qwen3-8B
   --host 127.0.0.1
   --port 13141
-  --mem-fraction-static 0.6  > /root/shared_data/260101-000000-000/teacher.log 2>&1 & timeout 1800 bash -c 'until curl -sf http://127.0.0.1:13141/health_generate > /dev/null; do sleep 5; done'
+  --mem-fraction-static 0.6
+  --disable-radix-cache  > /root/shared_data/260101-000000-000/teacher.log 2>&1 & timeout 1800 bash -c 'until curl -sf http://127.0.0.1:13141/health_generate > /dev/null; do sleep 5; done'
 
 ### 3
 nvidia-smi topo -m 2>/dev/null | grep -o 'NV[0-9][0-9]*' | wc -l
@@ -70,6 +71,7 @@ nvidia-smi topo -m 2>/dev/null | grep -o 'NV[0-9][0-9]*' | wc -l
   --loss-type custom_loss
   --custom-loss-function-path miles.backends.training_utils.loss.hub.crisp_topk.crisp_topk_loss_function
   --disable-compute-advantages-and-returns
+  --calculate-per-token-loss
   --opd-log-prob-top-k 128
   --optimizer adam
   --lr 1e-06

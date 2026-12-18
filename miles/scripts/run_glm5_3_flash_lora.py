@@ -9,6 +9,11 @@ DSA layers' MLA projections except `kv_b_proj`, and the dense and shared-expert 
 python scripts/run_glm5_3_flash_lora.py prepare --model-name GLM-5.3-Flash-4layer
 python scripts/run_glm5_3_flash_lora.py train --model-name GLM-5.3-Flash-4layer --num-nodes 1 --num-gpus-per-node 8
 python scripts/run_glm5_3_flash_lora.py train --model-name GLM-5.3-Flash --num-nodes 3 --num-gpus-per-node 8
+
+--crisp-data <rows from tools/opsd> trains the CRISP recipe instead of GRPO (scripts/run_crisp.py): the rollout
+engines score each response with their frozen base weights under the conciseness instruction, and the adapter
+is trained on the top-k reverse KL to that teacher. --crisp-teacher-update-interval M saves the adapter every M
+updates, and the engines then score with the newest save instead of the base (the periodic teacher refresh).
 """
 
 import os
@@ -16,6 +21,7 @@ from dataclasses import dataclass
 from typing import Literal
 
 import typer
+from scripts.run_crisp import _rollout_args, _teacher_args, _topk_loss_args
 from scripts.run_glm5_3_flash import _MODEL_REGISTRY
 
 import miles.utils.external_utils.command_utils as U
@@ -49,10 +55,17 @@ class ScriptArgs(U.ExecuteTrainConfig):
     enable_r3: bool = False
     skip_saving: bool = True
     extra_args: str = ""
+    crisp_data: str = ""
+    crisp_batch_size: int = 32
+    crisp_top_k: int = 128
+    # 0 keeps the frozen base as teacher; M > 0 refreshes it from the adapter saved every M updates
+    crisp_teacher_update_interval: int = 0
 
     def __post_init__(self):
         if self.hf_checkpoint is None:
             self.hf_checkpoint = f"{self.model_dir}/{self.model_name}"
+        if self.crisp_teacher_update_interval and (not self.crisp_data or self.skip_saving):
+            raise ValueError("--crisp-teacher-update-interval needs --crisp-data and --no-skip-saving")
 
     @property
     def megatron_model_type(self) -> str:
@@ -91,9 +104,10 @@ def _train(args: ScriptArgs):
         f"--hf-checkpoint {args.hf_checkpoint} --ref-load {args.ckpt_dir}/{args.megatron_model_type}_torch_dist "
         "--megatron-to-hf-mode raw "
     )
+    load_save_path = f"{args.save_dir}/{args.run_id}/checkpoints"
     if not args.skip_saving:
-        load_save_path = f"{args.save_dir}/{args.run_id}/checkpoints"
-        ckpt_args += f"--load {load_save_path} --save {load_save_path} --save-interval 10 "
+        save_interval = args.crisp_teacher_update_interval or 10
+        ckpt_args += f"--load {load_save_path} --save {load_save_path} --save-interval {save_interval} "
 
     lora_args = (
         f"--lora-rank {args.lora_rank} --lora-alpha {args.lora_alpha} "
@@ -116,6 +130,13 @@ def _train(args: ScriptArgs):
         "--input-key prompt "
         f"--rollout-max-response-len {args.rollout_max_response_len} "
     )
+
+    if args.crisp_data:
+        # one response per prompt, scored by the engines' frozen base: no --rm-url names a teacher server
+        rollout_args = _rollout_args(
+            data_path=args.crisp_data, num_rollout=args.num_rollout, num_prompts=args.crisp_batch_size, group_size=1,
+            response_length=args.rollout_max_response_len, rollout_seed=42, run_dir=f"{args.save_dir}/{args.run_id}",
+        ) + f"--global-batch-size {args.crisp_batch_size} "
 
     num_gpus = args.num_nodes * args.num_gpus_per_node
     # the frozen base needs no optimizer state, so experts spread over every GPU without PP
@@ -153,6 +174,11 @@ def _train(args: ScriptArgs):
         "--eps-clip 0.2 "
         "--eps-clip-high 0.28 "
     )
+
+    if args.crisp_data:
+        grpo_args = _teacher_args(teacher_url=None) + _topk_loss_args(top_k=args.crisp_top_k)
+        if args.crisp_teacher_update_interval:
+            grpo_args += f"--crisp-teacher-adapter-dir {load_save_path} "
 
     optimizer_args = (
         "--optimizer adam "
@@ -205,7 +231,7 @@ def _train(args: ScriptArgs):
 
     train_args = (
         f"{ckpt_args} {lora_args} {rollout_args} {optimizer_args} {grpo_args} "
-        f"{U.get_default_wandb_args(__file__, run_id=args.run_id)} "
+        f"{U.get_default_wandb_args(__file__, run_id=args.run_id, opsd_profile=bool(args.crisp_data))} "
         f"{perf_args} {sglang_args} {misc_args} {args.extra_args} "
     )
 

@@ -127,7 +127,7 @@ def topk_reverse_kl(student_logits, teacher_ids, teacher_log_probs, *, vocab_siz
 
 
 def crisp_topk_loss_function(args, batch, logits, sum_of_sample_mean):
-    """Custom loss (--loss-type custom_loss): per-response token mean, averaged over responses by the caller."""
+    """Custom loss (--loss-type custom_loss): reduced per-token with --calculate-per-token-loss, else per-response mean."""
     tp = get_parallel_state().tp
     vocab_start, group = tp.rank * logits.size(-1), tp.group if tp.size > 1 else None
     teacher_ids, teacher_log_probs = batch["teacher_topk_token_ids"], batch["teacher_topk_log_probs"]
@@ -152,7 +152,15 @@ def crisp_topk_loss_function(args, batch, logits, sum_of_sample_mean):
     layout = response_layout(args, batch, logits, sum_of_sample_mean)
     reverse_kl = layout.map_logit_rows(logits, reverse_kl_rows, side=teacher_rows)["reverse_kl"]
     loss = layout.sum_of_sample_mean(reverse_kl)
-    return loss, {"opsd_reverse_kl": loss.detach()}
+    log = {"opsd_reverse_kl": loss.detach()}
+    if (weights := batch.get("crisp_kl_weights")) is not None:
+        # --crisp-kl-pass-rate-weight: one weight per response, its prompt group's pass rate
+        weight_rows = layout.rows_at_positions(
+            lambda i, positions: torch.full((len(positions),), float(torch.as_tensor(weights[i]).reshape(-1)[0]))
+        ).to(reverse_kl.dtype)
+        loss = layout.sum_of_sample_mean(reverse_kl * weight_rows)
+        log["opsd_weighted_reverse_kl"] = loss.detach()
+    return loss, log
 
 
 def crisp_grpo_loss_function(args, batch, logits, sum_of_sample_mean):

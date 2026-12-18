@@ -200,6 +200,7 @@ class Sample:
     opd_reverse_kl: list[float] | None = None  # Precomputed per-token OPD reverse-KL estimate
     teacher_topk_token_ids: numpy.ndarray | None = None  # CRISP: teacher top-k ids, [response_length, k], int32
     teacher_topk_log_probs: numpy.ndarray | None = None  # CRISP: their teacher log-probs, same shape, float32
+    crisp_kl_weight: numpy.ndarray | None = None  # CRISP + GRPO: [1] float32 weight of this sample's reverse KL
 
     class Status(Enum):
         PENDING = "pending"

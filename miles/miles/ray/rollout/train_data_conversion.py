@@ -39,6 +39,7 @@ ROLLOUT_DATA_TENSOR_DTYPES = {
     "opd_reverse_kl": "float32",
     "teacher_topk_token_ids": "int32",
     "teacher_topk_log_probs": "float32",
+    "crisp_kl_weights": "float32",
     "rollout_routed_experts": "int32",
     "rollout_indexer_topk": "int32",
 }
@@ -232,6 +233,9 @@ def convert_samples_to_train_data(
     if samples[0].teacher_topk_token_ids is not None:
         train_data["teacher_topk_token_ids"] = [sample.teacher_topk_token_ids for sample in samples]
         train_data["teacher_topk_log_probs"] = [sample.teacher_topk_log_probs for sample in samples]
+
+    if samples[0].crisp_kl_weight is not None:
+        train_data["crisp_kl_weights"] = [sample.crisp_kl_weight for sample in samples]
 
     x = metadata.get("dynamic_global_batch_size")
     assert args.use_dynamic_global_batch_size == (x is not None)
@@ -541,6 +545,7 @@ def _package_shards(args, data: dict[str, Any], partitions) -> list[dict[str, An
             "opd_reverse_kl",
             "teacher_topk_token_ids",
             "teacher_topk_log_probs",
+            "crisp_kl_weights",
             "seq_witness_ids",
             "weight_versions",
             "adapter_slots",

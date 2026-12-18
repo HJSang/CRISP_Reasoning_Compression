@@ -181,6 +181,7 @@ def _merge_sample_pair(a: Sample, b: Sample, tokenizer) -> Sample:
             # The teacher scores a sample after its turns are merged, so both are still unset here.
             teacher_topk_token_ids=_merge_equal_value("teacher_topk_token_ids"),
             teacher_topk_log_probs=_merge_equal_value("teacher_topk_log_probs"),
+            crisp_kl_weight=_merge_equal_value("crisp_kl_weight"),
             rollout_routed_experts=b.rollout_routed_experts,
             rollout_indexer_topk=b.rollout_indexer_topk,
             rollout_store_plan=store_plan,

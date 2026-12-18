@@ -15,6 +15,12 @@ different, stronger model as long as it shares the student's tokenizer; such a t
 The teacher becomes progressive by loading each exported student checkpoint into that server
 (``refresh_teacher``, a post-save hook).
 
+Without ``--rm-url`` the rollout engines themselves are the teacher. Under LoRA they score with their frozen
+base weights (a teacher request names no adapter), which is the original model as teacher at no extra GPUs;
+without LoRA they score with the current student. ``--crisp-teacher-adapter-dir`` (the trainer's ``--save``) makes
+that LoRA teacher progressive: each newly saved student adapter is loaded into the engines as a second adapter,
+and the teacher scores with it from then on.
+
 Data rows: ``prompt`` is a question string or the messages of a logged conversation whose next turn is generated,
 and ``metadata.teacher_prompt`` is the same thing with the conciseness instruction. ``metadata.tools`` holds tool
 definitions, and ``metadata.reasoning_only`` restricts the loss to the reasoning span of the response.
@@ -25,11 +31,13 @@ episode after the same first prompt with ``metadata.teacher_instruction`` insert
 """
 
 import argparse
+import asyncio
 import copy
 import json
 import logging
 import urllib.request
 from argparse import Namespace
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -43,8 +51,11 @@ from miles.rollout.generate_utils.generate_endpoint_utils import (
     compute_routing_headers,
     update_sample_from_response,
 )
+from miles.rollout.inference_rollout.inference_rollout_train import get_worker_urls
+from miles.rollout.reward_shaping import is_correct_reward, reward_group_segments
 from miles.rollout.rm_hub import async_rm
 from miles.utils.args.utils import config_values
+from miles.utils.chat_template_utils import deepseek, template
 from miles.utils.http_utils import post
 from miles.utils.types import Sample
 
@@ -59,6 +70,21 @@ _TASK_REWARD = "crisp_task_reward"
 # One reload of a full checkpoint from disk; generous because a timeout aborts the run.
 _TEACHER_RELOAD_TIMEOUT_SECS = 1800
 
+# The engines' name for the refreshed LoRA teacher, next to the student's own adapter.
+TEACHER_ADAPTER_NAME = "crisp_teacher"
+
+# Iteration of the saved adapter the engines hold as the teacher (None: the frozen base). One rollout process
+# scores every sample, so this module state is the single owner; its lock makes concurrent scorers load once.
+_lora_teacher: dict[str, Any] = {"iteration": None, "loop": None, "lock": None}
+
+
+def _lora_teacher_lock() -> asyncio.Lock:
+    # a lock binds to the event loop it first waits on, so a new loop gets a new lock
+    loop = asyncio.get_running_loop()
+    if _lora_teacher["loop"] is not loop:
+        _lora_teacher.update(loop=loop, lock=asyncio.Lock())
+    return _lora_teacher["lock"]
+
 
 def encode_conversation(tokenizer, prompt: str | list[dict], tools: list[dict] | None = None) -> list[int]:
     """Thinking-mode prompt IDs: a raw question is one user message, a message list is a logged conversation."""
@@ -66,9 +92,15 @@ def encode_conversation(tokenizer, prompt: str | list[dict], tools: list[dict] |
     # Passing tools only when present keeps tool-free prompts byte-identical to the single-message path.
     extra = {"tools": tools} if tools else {}
     # Render to text, then encode: apply_chat_template's tokenized return type differs across versions.
-    text = tokenizer.apply_chat_template(
-        messages, tokenize=False, add_generation_prompt=True, enable_thinking=True, **extra
-    )
+    if deepseek.model_type(tokenizer) is not None:
+        # DeepSeek checkpoints have no HF template for thinking mode; Miles renders them with their own encoder
+        text = template.apply_chat_template(
+            messages, tokenizer=tokenizer, tokenize=False, add_generation_prompt=True, enable_thinking=True, **extra
+        )
+    else:
+        text = tokenizer.apply_chat_template(
+            messages, tokenize=False, add_generation_prompt=True, enable_thinking=True, **extra
+        )
     return tokenizer.encode(text, add_special_tokens=False)
 
 
@@ -191,11 +223,12 @@ async def reward_func(args: Namespace, sample: Sample, **kwargs: Any) -> dict[st
         return await opd.reward_func(args, teacher_sample, **kwargs)
     if top_k <= 0:
         raise ValueError("CRISP top-k scoring requires a positive --opd-log-prob-top-k")
-    reply = await opd._post_json(
-        args.rm_url,
-        opd._score_payload(teacher_sample.tokens, top_k=top_k),
-        timeout_secs=args.sglang_router_request_timeout_secs,
-    )
+    # No teacher server: the rollout engines score, with their base weights when the student is a LoRA adapter.
+    teacher_url = args.rm_url or f"http://{args.sglang_router_ip}:{args.sglang_router_port}/generate"
+    payload = opd._score_payload(teacher_sample.tokens, top_k=top_k)
+    if (adapter := await _refreshed_teacher_adapter(args)) is not None:
+        payload["lora_path"] = adapter
+    reply = await opd._post_json(teacher_url, payload, timeout_secs=args.sglang_router_request_timeout_secs)
     if args.rm_type:
         # GRPO + CRISP: the configured rule-based grader supplies the task reward next to the teacher signal.
         # This function is the configured custom reward, so the grader call must not resolve back to it.
@@ -206,7 +239,74 @@ async def reward_func(args: Namespace, sample: Sample, **kwargs: Any) -> dict[st
     return reply
 
 
+def newest_saved_adapter(save_dir: str) -> tuple[int, str] | None:
+    """(iteration, dir) of the newest ``iter_N/adapter`` whose PEFT export is written, or None before any save."""
+    saved = [
+        (int(path.parent.name.removeprefix("iter_")), str(path))
+        for path in Path(save_dir).glob("iter_*/adapter")
+        # the PEFT files follow the commit of the dir, so a dir without them is still being written
+        if (path / "adapter_config.json").is_file() and (path / "adapter_model.safetensors").is_file()
+    ]
+    return max(saved, default=None)
+
+
+async def _refreshed_teacher_adapter(args: Namespace) -> str | None:
+    """The adapter the LoRA teacher scores with: the newest saved student, loaded into every engine on first use.
+
+    None until the first save, so the teacher is the frozen base, which is also the step-0 student. Loading happens
+    here, during a rollout, because the colocated engines are paused while the trainer saves.
+    """
+    if not args.crisp_teacher_adapter_dir:
+        return None
+    if args.rm_url:
+        raise ValueError("--crisp-teacher-adapter-dir refreshes the engines' LoRA teacher; a --rm-url server is another")
+    async with _lora_teacher_lock():
+        newest = newest_saved_adapter(args.crisp_teacher_adapter_dir)
+        if newest is not None and newest[0] != _lora_teacher["iteration"]:
+            await _load_teacher_adapter(args, path=newest[1])
+            _lora_teacher["iteration"] = newest[0]
+            logger.info(f"CRISP LoRA teacher now scores with the student saved at iteration {newest[0]}: {newest[1]}")
+    return TEACHER_ADAPTER_NAME if _lora_teacher["iteration"] is not None else None
+
+
+async def _load_teacher_adapter(args: Namespace, *, path: str) -> None:
+    worker_urls = await get_worker_urls(args)
+    if not worker_urls:
+        raise RuntimeError("CRISP found no SGLang engine behind the router to load the teacher adapter into")
+    request = {"lora_name": TEACHER_ADAPTER_NAME, "lora_path": path, "upsert": True}
+    replies = await asyncio.gather(
+        *(
+            opd._post_json(f"{url}/load_lora_adapter", request, timeout_secs=_TEACHER_RELOAD_TIMEOUT_SECS)
+            for url in worker_urls
+        )
+    )
+    # A failed load stops the run: silently distilling toward a stale teacher is worse.
+    if failed := [(url, reply) for url, reply in zip(worker_urls, replies, strict=True) if not reply.get("success")]:
+        raise RuntimeError(f"SGLang engines rejected the CRISP teacher adapter {path}: {failed}")
+
+
+def _add_reward_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--crisp-teacher-adapter-dir",
+        type=str,
+        default="",
+        help="Under LoRA without --rm-url: the trainer's --save; each newly saved adapter becomes the teacher.",
+    )
+    parser.add_argument(
+        "--crisp-kl-pass-rate-weight",
+        action="store_true",
+        help="GRPO + CRISP: weight each response's reverse KL by its prompt group's pass rate, so prompts the "
+        "student cannot solve are not compressed.",
+    )
+
+
+reward_func.add_arguments = _add_reward_arguments
+
+
 def post_process_rewards(args: Namespace, samples: list[Sample], **kwargs: Any) -> tuple[list[float], list[float]]:
+    weight_by_pass_rate = args.crisp_kl_pass_rate_weight
+    if weight_by_pass_rate and not args.rm_type:
+        raise ValueError("--crisp-kl-pass-rate-weight needs graded responses (--rm-type)")
     for sample in samples:
         # The prefix has served its purpose; it would otherwise travel with the metadata into the train data.
         sample.metadata = {key: value for key, value in sample.metadata.items() if key != _TEACHER_PROMPT_IDS}
@@ -226,8 +326,17 @@ def post_process_rewards(args: Namespace, samples: list[Sample], **kwargs: Any) 
         # The teacher response is megabytes per sample at top-k; only the task reward stays: the grader's, else an
         # episode's own verdict (metadata.reward), else zero.
         sample.reward = sample.reward.get(_TASK_REWARD, float(sample.metadata.get("reward") or 0.0))
+    if weight_by_pass_rate:
+        for group in reward_group_segments(args, samples):
+            pass_rate = np.float32(np.mean([is_correct_reward(samples[i].reward) for i in group]))
+            for i in group:
+                samples[i].crisp_kl_weight = np.array([pass_rate], dtype=np.float32)
     # Group normalization of the task reward is the default path's.
     return _post_process_rewards(args, samples, custom_reward_post_process_func=None)
+
+
+# each hook sees only its own flags; the post-process reads --crisp-kl-pass-rate-weight, so it declares them too
+post_process_rewards.add_arguments = _add_reward_arguments
 
 
 def refresh_teacher(args: Namespace, rollout_id: int, checkpoint_dir: str | None, hf_checkpoint_dir: str | None) -> None:

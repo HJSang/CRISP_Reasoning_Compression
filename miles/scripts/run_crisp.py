@@ -16,6 +16,8 @@ Two variants share this recipe:
       GRPO policy loss added to --kl-coef times the reverse KL. The reward needs
       finished responses: raise --response-length (and --sequence-length,
       --max-tokens-per-gpu) and pass --recompute.
+  --kl-pass-rate-weight: with --grpo-group-size, weight each response's reverse KL by its prompt
+      group's pass rate, so prompts the student cannot solve are not compressed.
 
 Defaults follow workspace/execution-configs/qwen3-8b-opsd-length-prune.json where
 they carry over. This is a new Miles implementation, not a validated paper
@@ -43,6 +45,8 @@ Args:
   --teacher-gpu / --teacher-port / --teacher-mem-fraction: Where the teacher server runs.
   --tensor-parallel-size / --num-gpus-per-node: Training and rollout layout.
   --recompute / --no-recompute: Recompute activations in the backward pass (long sequences).
+  --calculate-per-token-loss / --no-calculate-per-token-loss: Weight every response token equally instead of
+      averaging within each response first (avoids short-trace gradient bias).
   --harbor-tasks-dir: One Harbor task directory per metadata.instance_id; enables live episodes.
   --harbor-env-type / --tito-model / --max-seq-len / --session-server-workers / --agent-timeout: Episode settings.
   --extra-args: Further train.py flags, for example the CPU-offloaded optimizer a 27B student needs.
@@ -86,6 +90,8 @@ class ScriptArgs(U.ExecuteTrainConfig):
     refresh_teacher: bool = True
     grpo_group_size: int = 0
     kl_coef: float = 1.0
+    kl_pass_rate_weight: bool = False
+    calculate_per_token_loss: bool = True
     global_batch_size: int = 32
     # One full-length sequence per microbatch: two (20480 tokens) ran an 8B TP2 rank out of a 178 GiB GPU.
     max_tokens_per_gpu: int = 10240
@@ -119,6 +125,8 @@ class ScriptArgs(U.ExecuteTrainConfig):
             raise ValueError("A different teacher model cannot load student checkpoints; pass --no-refresh-teacher")
         if self.grpo_group_size and (not self.teacher_top_k or self.global_batch_size % self.grpo_group_size):
             raise ValueError("GRPO + CRISP needs the top-k teacher signal and a batch of whole prompt groups")
+        if self.kl_pass_rate_weight and not self.grpo_group_size:
+            raise ValueError("--kl-pass-rate-weight needs graded prompt groups (--grpo-group-size)")
 
     @property
     def model_path(self) -> str:
@@ -143,11 +151,12 @@ class ScriptArgs(U.ExecuteTrainConfig):
 
 def _start_teacher(args: ScriptArgs, backend) -> None:
     """Runs after the launcher preamble, which kills every SGLang process on the node."""
+    # Disable radix cache on scoring teachers: prefix-cache hits shift SGLang input_top_logprobs vs cold prefill.
     backend.exec_command_cpu(
         f"mkdir -p {shlex.quote(args.run_dir)} && "
         f"CUDA_VISIBLE_DEVICES={args.teacher_gpu} nohup python3 -m sglang.launch_server "
         f"--model-path {shlex.quote(args.teacher_model_path)} --host 127.0.0.1 --port {args.teacher_port} "
-        f"--mem-fraction-static {args.teacher_mem_fraction} {args.teacher_extra_args} "
+        f"--mem-fraction-static {args.teacher_mem_fraction} --disable-radix-cache {args.teacher_extra_args} "
         f"> {shlex.quote(f'{args.run_dir}/teacher.log')} 2>&1 & "
         f"timeout 1800 bash -c 'until curl -sf {args.teacher_url}/health_generate > /dev/null; do sleep 5; done'"
     )
@@ -155,21 +164,55 @@ def _start_teacher(args: ScriptArgs, backend) -> None:
 
 def _algorithm_args(args: ScriptArgs) -> str:
     topk_loss = "miles.backends.training_utils.loss.hub.crisp_topk"
+    per_token = "--calculate-per-token-loss " if args.calculate_per_token_loss else ""
     if args.grpo_group_size:
         return (
             f"--loss-type custom_loss --custom-loss-function-path {topk_loss}.crisp_grpo_loss_function "
-            f"--advantage-estimator grpo --entropy-coef 0.0 --rm-type dapo --label-key label "
-            f"--opd-log-prob-top-k {args.teacher_top_k} --opd-kl-coef {args.kl_coef!r} "
+            f"--advantage-estimator grpo --entropy-coef 0.0 --rm-type dual_path_math --label-key label "
+            f"{per_token}--opd-log-prob-top-k {args.teacher_top_k} --opd-kl-coef {args.kl_coef!r} "
+            + ("--crisp-kl-pass-rate-weight " if args.kl_pass_rate_weight else "")
         )
     if args.teacher_top_k:
-        return (
-            f"--loss-type custom_loss --custom-loss-function-path {topk_loss}.crisp_topk_loss_function "
-            f"--disable-compute-advantages-and-returns --opd-log-prob-top-k {args.teacher_top_k} "
-        )
+        return _topk_loss_args(top_k=args.teacher_top_k, calculate_per_token_loss=args.calculate_per_token_loss)
     return (
         # Zero task reward: the only signal is the sampled-token reverse KL to the teacher.
         "--loss-type policy_loss --advantage-estimator grpo --entropy-coef 0.0 "
-        "--use-opd --opd-type sglang --opd-kl-coef 1.0 --opd-log-prob-top-k 0 "
+        f"{per_token}--use-opd --opd-type sglang --opd-kl-coef 1.0 --opd-log-prob-top-k 0 "
+    )
+
+
+def _rollout_args(
+    *, data_path: str, num_rollout: int, num_prompts: int, group_size: int, response_length: int, rollout_seed: int,
+    run_dir: str,
+) -> str:
+    """The CRISP rollout block; shared with the LoRA launchers that take --crisp-data."""
+    return (
+        f"--prompt-data {shlex.quote(data_path)} --input-key problem --metadata-key metadata "
+        "--custom-generate-function-path miles.rollout.crisp.generate "
+        f"--rollout-shuffle --num-rollout {num_rollout} "
+        f"--rollout-batch-size {num_prompts} --n-samples-per-prompt {group_size} "
+        f"--rollout-max-response-len {response_length} "
+        "--rollout-temperature 1.0 --rollout-top-p 1.0 --rollout-top-k -1 "
+        f"--rollout-seed {rollout_seed} "
+        f"--save-debug-rollout-data {shlex.quote(f'{run_dir}/rollouts/{{rollout_id}}.pt')} "
+    )
+
+
+def _teacher_args(*, teacher_url: str | None) -> str:
+    """Teacher scoring; without a teacher server the rollout engines score (their base weights under LoRA)."""
+    server = f"--rm-url {teacher_url}/generate " if teacher_url else ""
+    return (
+        "--custom-rm-path miles.rollout.crisp.reward_func "
+        "--custom-reward-post-process-path miles.rollout.crisp.post_process_rewards " + server
+    )
+
+
+def _topk_loss_args(*, top_k: int, calculate_per_token_loss: bool = True) -> str:
+    per_token = "--calculate-per-token-loss " if calculate_per_token_loss else ""
+    return (
+        "--loss-type custom_loss --custom-loss-function-path "
+        "miles.backends.training_utils.loss.hub.crisp_topk.crisp_topk_loss_function "
+        f"--disable-compute-advantages-and-returns {per_token}--opd-log-prob-top-k {top_k} "
     )
 
 
@@ -216,21 +259,12 @@ def execute(args: ScriptArgs):
             "--custom-megatron-post-save-hook-path miles.rollout.crisp.refresh_teacher "
             f"--crisp-teacher-url {args.teacher_url} "
         )
-    rollout = (
-        f"--prompt-data {shlex.quote(f'{args.data_dir}/{args.dataset_name}')} --input-key problem --metadata-key metadata "
-        "--custom-generate-function-path miles.rollout.crisp.generate "
-        f"--rollout-shuffle --num-rollout {args.num_rollout} "
-        f"--rollout-batch-size {args.global_batch_size // group_size} --n-samples-per-prompt {group_size} "
-        f"--rollout-max-response-len {args.response_length} "
-        "--rollout-temperature 1.0 --rollout-top-p 1.0 --rollout-top-k -1 "
-        f"--rollout-seed {args.rollout_seed} "
-        f"--save-debug-rollout-data {shlex.quote(f'{args.run_dir}/rollouts/{{rollout_id}}.pt')} "
+    rollout = _rollout_args(
+        data_path=f"{args.data_dir}/{args.dataset_name}", num_rollout=args.num_rollout,
+        num_prompts=args.global_batch_size // group_size, group_size=group_size,
+        response_length=args.response_length, rollout_seed=args.rollout_seed, run_dir=args.run_dir,
     )
-    teacher = (
-        "--custom-rm-path miles.rollout.crisp.reward_func "
-        "--custom-reward-post-process-path miles.rollout.crisp.post_process_rewards "
-        f"--rm-url {args.teacher_url}/generate "
-    )
+    teacher = _teacher_args(teacher_url=args.teacher_url)
     optimizer = (
         f"--optimizer adam --lr {args.lr!r} --lr-decay-style constant --weight-decay 0.01 "
         "--adam-beta1 0.9 --adam-beta2 0.999 --adam-eps 1e-8 --clip-grad 1.0 "
