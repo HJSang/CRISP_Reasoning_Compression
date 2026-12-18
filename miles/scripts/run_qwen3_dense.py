@@ -42,7 +42,6 @@ from miles.utils.external_utils import command_utils
 
 _MODEL_NAMES = Literal[
     "Qwen3-4B",
-    "Qwen3-14B",
     "Qwen3-32B",
     "Qwen3.5-4B",
     "Qwen3.5-9B",
@@ -81,7 +80,6 @@ _RECIPES: dict[str, _Recipe] = {
         num_rollout=5,
         extra_sglang_args=f"--sglang-cuda-graph-bs-decode {_QWEN3_32B_CUDA_GRAPH_BS} ",
     ),
-    "Qwen3-14B": _Recipe("qwen3-14B", 2, 9216, 1, 0.6, False),
     "Qwen3.5-4B": _Recipe("qwen3.5-4B", 2, 9216, 1, 0.7, False),
     "Qwen3.5-9B": _Recipe("qwen3.5-9B", 2, 9216, 1, 0.6, False),
     "Qwen3.5-27B": _Recipe("qwen3.5-27B", 4, 8192, 1, 0.5, True),
@@ -113,7 +111,7 @@ def execute(args: ScriptArgs):
     U = args.create_backend()
     if args.cuda_visible_devices:
         # exported rather than passed along: ray reads it when it starts the head
-        os.environ["CUDA_VISIBLE_DEVICES"] = args.cuda_visible_devices
+        os.environ["CUDA_VISIBLE_DEVICES"] = args.cuda_visible_devices  # backend-parity-exempt: ray start reads it
 
     ckpt_args = (
         f"--hf-checkpoint {args.model_dir}/{args.model_name} "

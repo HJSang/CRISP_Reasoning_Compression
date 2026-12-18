@@ -1,3 +1,4 @@
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
@@ -137,6 +138,21 @@ async def test_disposing_an_executor_that_never_initialized_is_a_no_op() -> None
     assert executor._init_once.state is InitState.NOT_INITED
 
 
+async def test_disposing_an_initialized_executor_finishes_its_tracking_writers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Its W&B writer uploads in the background, so rows it has not sent are lost when the driver kills the actor."""
+    executor = _fresh_executor()
+    with executor._init_once.guarding():
+        pass
+    finished = []
+    monkeypatch.setattr(executor_module, "finish_tracking", lambda: finished.append(True))
+
+    await executor.dispose()
+
+    assert finished == [True]
+
+
 async def test_disposing_an_executor_whose_init_failed_still_sweeps_the_output_store(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -151,3 +167,25 @@ async def test_disposing_an_executor_whose_init_failed_still_sweeps_the_output_s
     await executor.dispose()
 
     assert swept == [True]
+
+
+class TestWaitTeachersReady:
+    @pytest.mark.parametrize(
+        ("opd_type", "debug_train_only", "waits"),
+        [("sglang", False, True), ("megatron", False, False), ("sglang", True, False)],
+    )
+    async def test_only_a_run_that_scores_with_an_sglang_teacher_waits(
+        self, monkeypatch: pytest.MonkeyPatch, opd_type: str, debug_train_only: bool, waits: bool
+    ) -> None:
+        waited = []
+
+        async def wait_teachers_ready(args) -> None:
+            waited.append(args)
+
+        monkeypatch.setattr(executor_module, "wait_teachers_ready", wait_teachers_ready)
+        executor = RolloutExecutor.__new__(RolloutExecutor)
+        executor.args = SimpleNamespace(use_opd=True, opd_type=opd_type, debug_train_only=debug_train_only)
+
+        await executor.wait_teachers_ready()
+
+        assert waited == ([executor.args] if waits else [])

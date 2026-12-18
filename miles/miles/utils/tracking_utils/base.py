@@ -51,12 +51,10 @@ class WandbBackend(TrackingBackend):
 
     def __init__(self) -> None:
         self._defined_step_key_groups: set[tuple[str, str]] = set()
-        self._opsd_profile = False
 
     def init(self, args, *, primary: bool = True, **kwargs) -> None:
         from . import wandb_utils
 
-        self._opsd_profile = args.wandb_opsd_profile
         if primary:
             wandb_utils.init_wandb_primary(args, **kwargs)
         else:
@@ -65,12 +63,6 @@ class WandbBackend(TrackingBackend):
     def log(self, metrics: dict[str, Any], step: int | None = None, **kwargs) -> None:
         import wandb
 
-        if self._opsd_profile:
-            from .opsd_wandb import metrics as select_metrics
-
-            metrics = select_metrics(metrics)
-            if not metrics:
-                return
         wandb.log(metrics)
 
     def define_step_key_metric_group(self, prefix: str, step_key: str) -> None:
@@ -113,10 +105,13 @@ class TensorboardBackend(TrackingBackend):
 
 
 class MlflowBackend(TrackingBackend):
+    def __init__(self) -> None:
+        self._primary = True
 
     def init(self, args, *, primary: bool = True, **kwargs) -> None:
         from . import mlflow_utils
 
+        self._primary = primary
         mlflow_utils.init_mlflow(args, primary=primary, **kwargs)
 
     def log(self, metrics: dict[str, Any], step: int | None = None, **kwargs) -> None:
@@ -125,6 +120,9 @@ class MlflowBackend(TrackingBackend):
         mlflow_utils.log_metrics(metrics, step=step)
 
     def finish(self) -> None:
+        # A secondary attached to the primary's run, and end_run would mark that shared run finished on the server.
+        if not self._primary:
+            return
         from . import mlflow_utils
 
         mlflow_utils.finish()
@@ -136,7 +134,7 @@ class PrometheusBackend(TrackingBackend):
 
     @classmethod
     def is_supported(cls, args) -> bool:
-        return ClusterBackend(args.cluster_backend) is not ClusterBackend.KUBERNETES
+        return ClusterBackend(args.cluster_backend).provides_ray_cluster()
 
     def init(self, args, *, primary: bool = True, **kwargs) -> None:
         from .prometheus_utils import init_prometheus
