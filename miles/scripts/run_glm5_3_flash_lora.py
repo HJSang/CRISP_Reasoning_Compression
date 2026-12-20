@@ -50,8 +50,13 @@ class ScriptArgs(U.ExecuteTrainConfig):
     rollout_max_response_len: int = 4096
     lora_rank: int = 16
     lora_alpha: int = 32
+    lr: float = 5e-6
     target_modules: str = "attn,mlp"
     exclude_modules: str = "*.mlp.experts.*,*.self_attn.kv_b_proj"
+    checkpoint_service: bool = False
+    save_upload_uri: str = ""
+    save_upload_allow_user_credentials: bool = False
+    keep_recent_checkpoints: int | None = None
     enable_r3: bool = False
     skip_saving: bool = True
     extra_args: str = ""
@@ -107,6 +112,14 @@ def _train(args: ScriptArgs):
     if not args.skip_saving:
         save_interval = args.crisp_teacher_update_interval or 10
         ckpt_args += f"--load {load_save_path} --save {load_save_path} --save-interval {save_interval} "
+        if args.checkpoint_service or args.save_upload_uri:
+            ckpt_args += "--custom-checkpointer-path miles.utils.checkpoint_service.plugin.create_checkpointer "
+            if args.save_upload_uri:
+                ckpt_args += f"--save-upload-uri {args.save_upload_uri} "
+            if args.save_upload_allow_user_credentials:
+                ckpt_args += "--save-upload-allow-user-credentials "
+        if args.keep_recent_checkpoints is not None:
+            ckpt_args += f"--keep-recent-checkpoints {args.keep_recent_checkpoints} "
 
     lora_args = (
         f"--lora-rank {args.lora_rank} --lora-alpha {args.lora_alpha} "
@@ -181,7 +194,7 @@ def _train(args: ScriptArgs):
 
     optimizer_args = (
         "--optimizer adam "
-        "--lr 1e-5 "
+        f"--lr {args.lr!r} "
         "--lr-decay-style constant "
         "--weight-decay 0.1 "
         "--adam-beta1 0.9 "
