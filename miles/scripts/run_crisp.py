@@ -181,7 +181,7 @@ class ScriptArgs(U.ExecuteTrainConfig):
     def resolved_lr(self) -> float:
         if self.lr is not None:
             return self.lr
-        return 1e-5 if self.is_lora else 1e-6
+        return 5e-6 if self.is_lora else 1e-6
 
     @property
     def checkpoint_dir(self) -> str:

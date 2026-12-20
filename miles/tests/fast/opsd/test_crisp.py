@@ -233,7 +233,7 @@ def test_launcher_defaults_to_lora_with_engine_teacher_and_supports_full_mode(mo
         "--save /root/shared_data/cell/checkpoints --save-interval 50 ",
         "--crisp-teacher-adapter-dir /root/shared_data/cell/checkpoints ",
         "--sglang-lora-backend triton --sglang-max-lora-rank 16 --sglang-disable-radix-cache ",
-        "--lr 1e-05 ",
+        "--lr 5e-06 ",
         "--calculate-per-token-loss ",
     ):
         assert expected in lora_args
