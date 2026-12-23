@@ -1,6 +1,6 @@
 """Merge a PEFT LoRA adapter (e.g. ``checkpoints/iter_0000049/adapter``) into its base HF checkpoint.
 
-Always write merged models to ``/workspace`` or ``/data-volume`` (never the ephemeral root disk)
+Always write merged models to persistent storage (never an ephemeral root disk)
 before running 30K/64K SGLang benchmarks, since live ``--enable-lora`` serving is much slower.
 
 Usage:
@@ -35,7 +35,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Merge a CRISP PEFT LoRA adapter into its base HF model.")
     parser.add_argument("--base", required=True, help="Base HuggingFace checkpoint directory.")
     parser.add_argument("--adapter", required=True, help="PEFT adapter directory (e.g. iter_0000049/adapter).")
-    parser.add_argument("--output", required=True, help="Destination directory on /workspace or /data-volume.")
+    parser.add_argument("--output", required=True, help="Destination directory on persistent storage.")
     parser.add_argument("--dtype", default="bfloat16", choices=("bfloat16", "float16", "float32"))
     args = parser.parse_args()
     out_dir = merge_lora(base=args.base, adapter=args.adapter, output=args.output, dtype=args.dtype)

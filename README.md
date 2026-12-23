@@ -12,8 +12,8 @@ This repository contains the code for **CRISP** (**C**ompressed **R**easoning vi
 
 New OPSD experiments use the vendored [Miles source](miles/) in this repository.
 Make code changes directly under `miles/`; the files are tracked by CRISP as
-ordinary source. The initial import is pinned to upstream commit
-`b24cfa34b94a53a26edcb5dd0e8d9a16868505fa`, recorded in
+ordinary source. The vendored Miles tree is pinned to upstream commit
+`c6cf9c93692bc8cebdcea8188067c7e585adb3d7`, recorded in
 [CRISP_UPSTREAM.json](miles/CRISP_UPSTREAM.json), with its license and notices
 preserved. Read the [HTML development guide](docs/miles-development.html) for
 the code layout and workflow.
@@ -36,13 +36,15 @@ source import.
 
 ### CRISP recipe on Miles (SGLang teacher)
 
-`miles/scripts/run_crisp.py` runs the CRISP loop on Miles with an SGLang teacher. The student
-samples from the unchanged question on the rollout engines; a second SGLang server holding the same
-model scores those tokens after the question with the conciseness instruction and returns its top
-`--teacher-top-k` (default 128) log-probabilities per position; training minimizes
-KL(student || teacher) over those tokens plus one bucket for the rest of the vocabulary. Every
-`--teacher-update-interval` updates the student is exported and loaded into the teacher server.
-`--teacher-top-k 0` switches to the sampled-token signal of Miles OPD.
+`miles/scripts/run_crisp.py` runs the CRISP loop on Miles with an SGLang teacher. By default
+(`--train-mode lora`, `rank=16`, `alpha=32`, `lr=5e-6`), the student trains a LoRA adapter while the
+colocated rollout engines serve as the teacher with radix cache disabled (`--sglang-disable-radix-cache`).
+Pass `--train-mode full` or `--teacher-model-name` to run a separate teacher server on `--teacher-gpu`.
+Every `--teacher-update-interval` updates, the saved checkpoint (`iter_N/adapter` under LoRA) is
+loaded into the teacher; `--checkpoint-service` and `--save-upload-uri s3://...` enable manifest-backed
+remote storage and resume. Training minimizes reverse KL(student || teacher) over the teacher's top
+`--teacher-top-k` (default 128) tokens plus one bucket for the rest of the vocabulary (`--teacher-top-k 0`
+switches to sampled-token Miles OPD).
 
 ```bash
 cd miles
@@ -50,11 +52,20 @@ cd miles
 python tools/opsd/prepare_crisp.py --input dapo_math_17k_crisp_train_full_vocab_v2.parquet \
     --output /root/datasets/crisp-concise.jsonl --tokenizer /root/models/Qwen3-8B
 python scripts/run_crisp.py --model-dir /root/models --data-dir /root/datasets --num-rollout 2
+# Merge a LoRA adapter back into its base HF checkpoint before long-context evaluation.
+python tools/opsd/merge_lora.py --base /root/models/Qwen3-8B \
+    --adapter /root/runs/<run-id>/checkpoints/iter_0000049/adapter \
+    --output /root/merged/<run-id>-s49
 ```
 
+Additional CRISP entry points under `miles/`:
+- `miles/rollout/crisp_multiturn.py` and `scripts/run_crisp_multiturn.py`: multi-turn tool-calling CRISP (`--placement sys|every|last`, `--reasoning-only` / `--no-reasoning-only`) on the ReTool v2 Python sandbox.
+- `miles/rollout/crisp_routed.py`: correctness-routed teacher (`dual_path_math` grader).
+- `tools/opsd/q8b_baselines.py` and `tools/opsd/dler_rm.py`: context-distillation SFT and DLER-style GRPO baseline launchers.
+- `tools/opsd/evaluate_crisp.py`: dual-path math evaluation harness.
+
 This differs from the paper pipeline below, which sums the KL over the full vocabulary; the top-k
-form is a lower bound that becomes exact as k reaches the vocabulary. It has passed short smoke
-tests only and is not a validated reproduction.
+form is a lower bound that becomes exact as k reaches the vocabulary.
 
 ## Key Idea
 
